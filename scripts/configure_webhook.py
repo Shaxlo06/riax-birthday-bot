@@ -23,28 +23,35 @@ def main() -> int:
         print("Webhook URL xavfsiz HTTPS /api/webhook manzili bo‘lishi kerak.")
         return 2
     api = f"https://api.telegram.org/bot{token}"
-    response = requests.post(
-        f"{api}/setWebhook",
-        json={
-            "url": url,
-            "secret_token": secret,
-            "allowed_updates": ["message", "callback_query"],
-            "drop_pending_updates": False,
-        },
-        timeout=20,
-    )
-    response.raise_for_status()
-    if not response.json().get("ok"):
-        print("Telegram webhook sozlanmadi.")
+    try:
+        response = requests.post(
+            f"{api}/setWebhook",
+            json={
+                "url": url,
+                "secret_token": secret,
+                "allowed_updates": ["message", "callback_query"],
+                "drop_pending_updates": False,
+            },
+            timeout=20,
+        )
+        response.raise_for_status()
+        if not response.json().get("ok"):
+            print("Telegram webhook sozlanmadi.")
+            return 1
+        info_response = requests.get(f"{api}/getWebhookInfo", timeout=20)
+        info_response.raise_for_status()
+    except requests.RequestException:
+        print("Telegram API bilan xavfsiz ulanish amalga oshmadi.")
         return 1
-    info_response = requests.get(f"{api}/getWebhookInfo", timeout=20)
-    info_response.raise_for_status()
     result = info_response.json().get("result", {})
     print(f"Webhook URL: {result.get('url', '—')}")
     print(f"Kutilayotgan update: {result.get('pending_update_count', 0)}")
     print(f"Max connections: {result.get('max_connections', '—')}")
     if result.get("last_error_date"):
         print("Telegram oxirgi webhook xatosi mavjud; Vercel runtime logini tekshiring.")
+        return 1
+    if result.get("url") != url:
+        print("Telegram webhook manzili kutilgan URL bilan mos emas.")
         return 1
     print("Webhook faol va Telegram xatosi qayd etilmagan.")
     return 0

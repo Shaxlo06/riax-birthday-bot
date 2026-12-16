@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import logging
+import os
 import secrets
+import sys
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -59,6 +63,30 @@ def create_app(
     @application.get("/api/webhook", response_class=PlainTextResponse)
     def webhook_health() -> str:
         return "RIAX Birthday Bot is running"
+
+    @application.post("/api/setup-webhook")
+    def setup_webhook() -> JSONResponse:
+        """One-deployment bootstrap; removed immediately after successful setup."""
+        if os.getenv("VERCEL_ENV") != "production":
+            raise HTTPException(status_code=404, detail="Not found")
+        from scripts.configure_webhook import main as configure_webhook
+
+        output = io.StringIO()
+        previous_argv = sys.argv
+        try:
+            sys.argv = [
+                "configure_webhook.py",
+                "https://riax-birthday-bot.vercel.app/api/webhook",
+            ]
+            with contextlib.redirect_stdout(output):
+                result = configure_webhook()
+        finally:
+            sys.argv = previous_argv
+        if result != 0:
+            logger.error("One-time webhook bootstrap failed")
+            raise HTTPException(status_code=502, detail="Webhook setup failed")
+        safe_lines = [line for line in output.getvalue().splitlines() if line.strip()]
+        return JSONResponse({"ok": True, "details": safe_lines})
 
     @application.post("/api/webhook")
     async def webhook(
