@@ -1,5 +1,6 @@
 
 {
+  "framework": null,
   "crons": [
     {
       "path": "/api/reminder",
