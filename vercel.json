@@ -1,6 +1,22 @@
 
 {
   "framework": null,
+  "builds": [
+    {
+      "src": "api/*.py",
+      "use": "@vercel/python"
+    }
+  ],
+  "routes": [
+    {
+      "src": "/api/webhook",
+      "dest": "/api/webhook.py"
+    },
+    {
+      "src": "/api/reminder",
+      "dest": "/api/reminder.py"
+    }
+  ],
   "crons": [
     {
       "path": "/api/reminder",
