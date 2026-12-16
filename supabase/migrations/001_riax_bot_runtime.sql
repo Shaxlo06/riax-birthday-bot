@@ -105,6 +105,3 @@ revoke all on function public.claim_notification_delivery(text, text, text, text
 revoke all on function public.claim_notification_delivery(text, text, text, text, text) from anon;
 revoke all on function public.claim_notification_delivery(text, text, text, text, text) from authenticated;
 grant execute on function public.claim_notification_delivery(text, text, text, text, text) to service_role;
-
--- Keep deduplication metadata bounded without removing business records.
-delete from public.processed_updates where processed_at < now() - interval '30 days';
