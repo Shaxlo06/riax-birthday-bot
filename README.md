@@ -1,0 +1,56 @@
+# RIAX Birthday
+
+RIAX kafedrasi xodimlari uchun tug‘ilgan kun, badal va eslatmalarni boshqaruvchi Telegram bot.
+
+## Arxitektura
+
+- `app.py` — Vercel aniqlaydigan yagona FastAPI ASGI entrypoint.
+- `riax_bot/` — Telegram, Supabase PostgREST, bot oqimlari va cron logikasi.
+- `supabase/migrations/001_riax_bot_runtime.sql` — mavjud ma’lumotlarni o‘chirmaydigan idempotent migration.
+- `vercel.json` — Hobby rejaga mos kuniga bir marta cron (`04:00 UTC = 09:00 Asia/Tashkent`).
+
+Vercel’da Root Directory bo‘sh qolishi kerak. Framework Preset `Other` yoki auto-detection bo‘lishi mumkin. Eski `api/*.py` build/route qoidalari ishlatilmaydi.
+
+## Muhit o‘zgaruvchilari
+
+Quyidagi nomlar o‘zgartirilmaydi:
+
+- `BOT_TOKEN`
+- `SUPABASE_URL`
+- `SUPABASE_KEY` — server-side `service_role` kaliti bo‘lishi kerak
+- `ADMIN_ID`
+- `CRON_SECRET`
+- `WEBHOOK_SECRET`
+
+Qiymatlarni `.env` yoki Git tarixiga kiritmang.
+
+## Supabase
+
+Avval Supabase SQL Editor’da [migration](supabase/migrations/001_riax_bot_runtime.sql) faylini bajaring. Migration mavjud `members`, `collections`, `payments`, `reminders` jadvallarini yoki ularning ma’lumotlarini o‘chirmaydi va RLS’ni o‘chirmaydi.
+
+## Lokal test
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest
+```
+
+Testlar tashqi Telegram yoki Supabase xizmatlariga real xabar yubormaydi.
+
+## Endpointlar
+
+- `GET /` — health check.
+- `GET /api/webhook` — `RIAX Birthday Bot is running`.
+- `POST /api/webhook` — faqat `X-Telegram-Bot-Api-Secret-Token` to‘g‘ri bo‘lsa update qabul qiladi.
+- `GET /api/reminder` — faqat `Authorization: Bearer $CRON_SECRET` bilan ishlaydi.
+
+## Webhook
+
+Deployment va migration’dan keyin muhit o‘zgaruvchilari mavjud terminalda:
+
+```powershell
+python scripts/configure_webhook.py https://riax-birthday-bot.vercel.app/api/webhook
+```
+
+Skript token yoki webhook secret’ni konsolga chiqarmaydi.

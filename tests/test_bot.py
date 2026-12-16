@@ -1,0 +1,182 @@
+from datetime import date, datetime
+
+from fastapi.testclient import TestClient
+
+from app import create_app
+from riax_bot.config import Settings
+from riax_bot.dates import next_birthday, upcoming_members
+from riax_bot.service import BotService
+from tests.fakes import FakeRepository, FakeTelegram
+
+
+def make_runtime():
+    settings = Settings("123:test", "https://example.supabase.co", "key", 999, "cron", "webhook")
+    repo = FakeRepository()
+    telegram = FakeTelegram()
+    service = BotService(settings, repo, telegram)
+    return settings, repo, telegram, service
+
+
+def message(update_id, user_id, text=None, **extra):
+    payload = {"update_id": update_id, "message": {"message_id": update_id, "from": {"id": user_id}, "chat": {"id": user_id}}}
+    if text is not None:
+        payload["message"]["text"] = text
+    payload["message"].update(extra)
+    return payload
+
+
+def callback(update_id, user_id, data):
+    return {"update_id": update_id, "callback_query": {"id": f"cb-{update_id}", "from": {"id": user_id}, "message": {"chat": {"id": user_id}}, "data": data}}
+
+
+def approved_member(repo, telegram_id=10, birthday="1990-05-10"):
+    row = repo.create_pending_member(telegram_id, "Dilnoza Test", birthday)
+    repo.update_member(row["id"], {"is_active": True, "approval_status": "approved"})
+    return row
+
+
+def test_health_webhook_auth_and_cron_auth():
+    settings, repo, telegram, _ = make_runtime()
+    client = TestClient(create_app(settings, repo, telegram))
+    assert client.get("/").status_code == 200
+    assert client.get("/api/webhook").text == "RIAX Birthday Bot is running"
+    assert client.post("/api/webhook", json={"update_id": 1}).status_code == 403
+    assert client.post("/api/webhook", headers={"X-Telegram-Bot-Api-Secret-Token": "webhook"}, json={"update_id": 1}).status_code == 200
+    assert client.get("/api/reminder").status_code == 401
+    assert client.get("/api/reminder", headers={"Authorization": "Bearer cron"}).status_code == 200
+
+
+def test_registration_and_admin_approval():
+    _, repo, telegram, service = make_runtime()
+    service.process_update(message(1, 10, "/start"))
+    service.process_update(message(2, 10, "Madina Karimova"))
+    service.process_update(message(3, 10, "14.03.1992"))
+    assert len(repo.members) == 1
+    assert repo.members[0]["is_active"] is False
+    service.process_update(callback(4, 999, f"member:approve:{repo.members[0]['id']}"))
+    assert repo.members[0]["is_active"] is True
+    assert any("tasdiqlandi" in item["text"] for item in telegram.messages)
+
+
+def test_birthday_calculation_handles_annual_recurrence_and_leap_day():
+    assert next_birthday(date(2000, 2, 29), date(2025, 3, 1)) == date(2026, 2, 28)
+    members = [{"full_name": "A", "birthday": "1990-12-20"}, {"full_name": "B", "birthday": "1990-12-18"}]
+    result = upcoming_members(members, date(2026, 12, 16))
+    assert [item[0]["full_name"] for item in result] == ["B", "A"]
+    assert result[0][2] == 2
+
+
+def test_all_five_commands_produce_real_responses():
+    _, repo, telegram, service = make_runtime()
+    member = approved_member(repo, birthday="1990-12-20")
+    repo.settings["payment_card"] = {"number": "8600 0000 0000 0000", "holder": "Test"}
+    repo.create_collection({"title": "Dekabr", "birthday_member_id": 99, "birthday_member_ids": [99], "amount": 100, "deadline": "2026-12-20", "reminder_date": "2026-12-16", "status": "active", "exclude_celebrants": True})
+    for index, command in enumerate(["/start", "/birthdays", "/payment", "/history", "/calendar"], start=1):
+        service.process_update(message(index, 10, command))
+    all_text = "\n".join(item["text"] for item in telegram.messages)
+    assert "RIAX Birthday" in all_text
+    assert "Yaqinlashayotgan" in all_text
+    assert "Dekabr" in all_text
+    assert "To‘lovlar tarixi" in all_text
+
+
+def test_receipt_submission_and_approval_rejection():
+    _, repo, telegram, service = make_runtime()
+    member = approved_member(repo)
+    collection = repo.create_collection({"title": "May", "birthday_member_id": 50, "birthday_member_ids": [50], "amount": 100, "deadline": "2026-05-10", "reminder_date": "2026-05-01", "status": "active", "exclude_celebrants": True})
+    service.process_update(callback(1, 10, f"pay:receipt:{collection['id']}"))
+    service.process_update(message(2, 10, photo=[{"file_id": "small"}, {"file_id": "large"}]))
+    assert repo.payments[0]["receipt_file_id"] == "large"
+    assert telegram.copies == [(999, 10, 2)]
+    payment_id = repo.payments[0]["id"]
+    service.process_update(callback(3, 999, f"payment:approve:{payment_id}"))
+    assert repo.payments[0]["status"] == "approved"
+    service.process_update(callback(4, 999, f"payment:reject:{payment_id}"))
+    assert repo.payments[0]["status"] == "rejected"
+
+
+def test_history_is_private_and_filtered_to_member():
+    _, repo, telegram, service = make_runtime()
+    member = approved_member(repo)
+    other = repo.create_pending_member(11, "Other User", "1990-01-01")
+    repo.update_member(other["id"], {"is_active": True})
+    collection = repo.create_collection({"title": "Private Collection", "status": "closed"})
+    repo.payments.extend([
+        {"id": 1, "member_id": member["id"], "collection_id": collection["id"], "amount": 100, "status": "approved", "paid_at": datetime.now().isoformat()},
+        {"id": 2, "member_id": other["id"], "collection_id": collection["id"], "amount": 999, "status": "approved", "paid_at": datetime.now().isoformat()},
+    ])
+    service.process_update(message(1, 10, "/history"))
+    assert "100 so‘m" in telegram.messages[-1]["text"]
+    assert "999 so‘m" not in telegram.messages[-1]["text"]
+
+
+def test_admin_authorization_and_monthly_schedule():
+    _, repo, telegram, service = make_runtime()
+    approved_member(repo)
+    service.process_update(callback(1, 10, "admin:panel"))
+    assert "ruxsati" in telegram.messages[-1]["text"]
+    service.process_update(callback(2, 999, "admin:schedule"))
+    service.process_update(message(3, 999, "5,20"))
+    assert repo.settings["monthly_collection_days"] == [5, 20]
+
+
+def test_scheduled_reminder_is_deduplicated_and_skips_paid_member():
+    settings, repo, telegram, service = make_runtime()
+    first = approved_member(repo, 10)
+    second = approved_member(repo, 11)
+    collection = repo.create_collection({"title": "Yig‘im", "birthday_member_id": 99, "birthday_member_ids": [99], "amount": 100, "deadline": "2026-12-20", "reminder_date": "2026-12-16", "status": "active", "exclude_celebrants": True, "notification_scope": "private"})
+    repo.payments.append({"id": 1, "member_id": first["id"], "collection_id": collection["id"], "amount": 100, "status": "approved", "paid_at": "2026-12-15"})
+    now = datetime(2026, 12, 16, 9, 0, tzinfo=settings.timezone)
+    result1 = service.reminders.run(now)
+    result2 = service.reminders.run(now)
+    assert result1["sent"] == 1
+    assert result2["sent"] == 0
+    assert any(item["chat_id"] == second["telegram_id"] for item in telegram.messages)
+
+
+def test_excel_export():
+    _, repo, telegram, service = make_runtime()
+    approved_member(repo)
+    service.process_update(callback(1, 999, "admin:excel"))
+    assert telegram.documents and telegram.documents[0][1].endswith(".xlsx")
+
+
+def test_duplicate_update_processed_once():
+    _, repo, telegram, service = make_runtime()
+    approved_member(repo)
+    update = message(1, 10, "/start")
+    service.process_update(update)
+    service.process_update(update)
+    assert len(telegram.messages) == 1
+
+
+def test_admin_creates_edits_closes_and_activates_collection():
+    _, repo, telegram, service = make_runtime()
+    celebrant = approved_member(repo)
+    repo.settings["follow_up_offsets"] = [2, 5]
+    service.process_update(callback(1, 999, "admin:new_collection"))
+    service.process_update(
+        message(2, 999, f"Mart yig‘imi | {celebrant['id']} | 150000 | 2027-03-20 | 2027-03-10")
+    )
+    collection = repo.collections[0]
+    assert collection["status"] == "active"
+    assert collection["follow_up_dates"] == ["2027-03-12", "2027-03-15"]
+    service.process_update(callback(3, 999, f"collection:edit:{collection['id']}"))
+    service.process_update(
+        message(4, 999, f"Yangilangan | {celebrant['id']} | 175000 | 2027-03-22 | 2027-03-11")
+    )
+    assert collection["title"] == "Yangilangan"
+    service.process_update(callback(5, 999, f"collection:close:{collection['id']}"))
+    assert collection["status"] == "closed"
+    service.process_update(callback(6, 999, f"collection:activate:{collection['id']}"))
+    assert collection["status"] == "active"
+
+
+def test_birthday_greeting_is_deduplicated():
+    settings, repo, telegram, service = make_runtime()
+    approved_member(repo, birthday="1990-12-16")
+    repo.settings["birthday_greetings_enabled"] = True
+    repo.settings["birthday_private_enabled"] = True
+    today = datetime(2026, 12, 16, 9, 0, tzinfo=settings.timezone)
+    assert service.reminders.run(today)["greetings"] == 1
+    assert service.reminders.run(today)["greetings"] == 0
