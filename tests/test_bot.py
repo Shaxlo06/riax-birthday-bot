@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from app import create_app
 from riax_bot.config import Settings
-from riax_bot.database import DatabaseError
+from riax_bot.database import DatabaseError, SupabaseRepository
 from riax_bot.dates import next_birthday, upcoming_members
 from riax_bot.service import BotService
 from riax_bot.telegram import TelegramClient, TelegramError
@@ -265,6 +265,18 @@ def test_telegram_send_message_payload_and_sanitized_network_error():
     with pytest.raises(TelegramError) as exc_info:
         client.send_message(10, "Salom")
     assert "secret-token" not in str(exc_info.value)
+
+
+def test_supabase_headers_support_legacy_jwt_and_new_api_keys():
+    legacy_key = "header.payload.signature"
+    legacy = SupabaseRepository("https://example.supabase.co", legacy_key)
+    assert legacy.headers["apikey"] == legacy_key
+    assert legacy.headers["Authorization"] == f"Bearer {legacy_key}"
+
+    new_key = "sb_secret_test-placeholder"
+    modern = SupabaseRepository("https://example.supabase.co", new_key)
+    assert modern.headers["apikey"] == new_key
+    assert "Authorization" not in modern.headers
 
 
 def test_admin_creates_edits_closes_and_activates_collection():

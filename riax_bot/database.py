@@ -26,10 +26,15 @@ class SupabaseRepository:
         self.session = session or requests.Session()
         self.headers = {
             "apikey": key,
-            "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
+        # Legacy Supabase anon/service-role keys are JWTs and may be used as
+        # bearer tokens. New sb_publishable_/sb_secret_ keys are API keys, not
+        # JWTs; sending them as Bearer causes the gateway to reject them with
+        # HTTP 401 before PostgREST sees the request.
+        if key.count(".") == 2:
+            self.headers["Authorization"] = f"Bearer {key}"
 
     @staticmethod
     def _first(data: list[dict[str, Any]] | None) -> dict[str, Any] | None:
