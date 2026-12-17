@@ -4,7 +4,7 @@ import io
 import pytest
 import requests
 from fastapi.testclient import TestClient
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from app import create_app
 from riax_bot.config import Settings
@@ -296,6 +296,23 @@ def test_excel_export():
     approved_member(repo)
     service.process_update(callback(1, 999, "admin:excel"))
     assert telegram.documents and telegram.documents[0][1].endswith(".xlsx")
+
+
+def test_excel_report_contains_all_required_report_sections():
+    from riax_bot.reports import build_admin_report
+
+    _, repo, _, _ = make_runtime()
+    approved_member(repo)
+    content = build_admin_report(repo, date(2027, 5, 1))
+    workbook = load_workbook(io.BytesIO(content), data_only=False)
+    assert {
+        "Yillik jadval",
+        "May 2027",
+        "Yillik to‘lovlar 2027",
+        "To‘laganlar",
+        "To‘lamaganlar",
+        "Xabarlar hisoboti",
+    } <= set(workbook.sheetnames)
 
 
 def test_duplicate_update_processed_once():

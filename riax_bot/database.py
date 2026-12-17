@@ -487,6 +487,9 @@ class SupabaseRepository:
             },
         )
 
+    def list_notification_deliveries(self) -> list[dict[str, Any]]:
+        return self._select("notification_deliveries", order="created_at", desc=True)
+
     def claim_cron_run(self, run_key: str, local_date: str) -> bool:
         data = self._request(
             "POST",

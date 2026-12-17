@@ -222,6 +222,12 @@ class FakeRepository:
     def finish_delivery(self, dedupe_key, success, error=None):
         self.deliveries[dedupe_key] = "sent" if success else "failed"
 
+    def list_notification_deliveries(self):
+        return [
+            {"dedupe_key": key, "kind": "test", "chat_id": "—", "status": status, "sent_at": None, "last_error": None}
+            for key, status in self.deliveries.items()
+        ]
+
     def claim_cron_run(self, run_key, local_date):
         if self.cron_runs.get(run_key) in ("processing", "completed"):
             return False
