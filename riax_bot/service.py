@@ -7,10 +7,8 @@ import re
 from datetime import date, datetime
 from typing import Any
 
-from openpyxl import Workbook
-from openpyxl.styles import Font, PatternFill
-
 from .dates import MONTHS, money, parse_date, upcoming_members, valid_birthday_input
+from .database import DatabaseError
 from .keyboards import admin_menu, inline, main_menu
 from .reminders import ReminderEngine
 
@@ -48,14 +46,14 @@ class BotService:
         self.telegram.send_message(chat_id, text, keyboard)
 
     def _welcome(self, chat_id: int, telegram_id: int, member: dict[str, Any] | None) -> None:
-        name = html.escape(str(member.get("full_name", "aziz hamkasb"))) if member else "aziz hamkasb"
         text = (
             "🌸 <b>RIAX Birthday</b> 🌸\n\n"
-            f"Assalomu alaykum, <b>{name}</b>! 👋\n\n"
-            "Kafedramizning tug‘ilgan kunlarini birgalikda nishonlash uchun yaratilgan "
-            "maxsus botga xush kelibsiz!\n\n"
-            "🎂 Har bir tug‘ilgan kun — umumiy quvonch!\n\n"
-            "Kerakli bo‘limni tanlang."
+            "Assalomu alaykum, aziz hamkasb!\n\n"
+            "RIAX Birthday botiga xush kelibsiz!\n\n"
+            "🎂 Tug‘ilgan kunlar\n"
+            "💳 To‘lovlar\n"
+            "📜 To‘lovlar tarixi\n"
+            "🗓 Tug‘ilgan kunlar ro‘yxati"
         )
         self._send(chat_id, text, main_menu(self._is_admin(telegram_id)))
 
@@ -358,6 +356,9 @@ class BotService:
         )
 
     def _export_excel(self, chat_id: int) -> None:
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, PatternFill
+
         workbook = Workbook()
         members_sheet = workbook.active
         members_sheet.title = "Xodimlar"
@@ -802,7 +803,10 @@ class BotService:
         text = str(message.get("text", "")).strip()
         command = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
         if command == "/start":
-            self.repo.clear_state(telegram_id)
+            try:
+                self.repo.clear_state(telegram_id)
+            except DatabaseError:
+                logger.warning("Could not clear conversation state for /start")
             self._start(chat_id, user)
             return
         member = self._member(telegram_id)
@@ -853,16 +857,60 @@ class BotService:
             self._welcome(chat_id, telegram_id, member)
 
     def process_update(self, update: dict[str, Any]) -> None:
+        if not isinstance(update, dict):
+            return
         update_id = update.get("update_id")
-        if not isinstance(update_id, int):
+        if isinstance(update_id, bool) or not isinstance(update_id, int):
+            return
+        message = update.get("message")
+        callback = update.get("callback_query")
+        if message is not None and not self._valid_message(message):
+            return
+        if callback is not None and not self._valid_callback(callback):
             return
         if not self.repo.claim_update(update_id):
             return
         try:
-            if update.get("callback_query"):
-                self._handle_callback(update["callback_query"])
-            elif update.get("message"):
-                self._handle_message(update["message"])
+            if callback:
+                self._handle_callback(callback)
+            elif message:
+                self._handle_message(message)
         except Exception:
-            self.repo.release_update(update_id)
+            try:
+                self.repo.release_update(update_id)
+            except Exception:
+                logger.exception("Failed to release unsuccessful Telegram update %s", update_id)
             raise
+
+    @staticmethod
+    def _valid_message(message: Any) -> bool:
+        if not isinstance(message, dict):
+            return False
+        user = message.get("from")
+        chat = message.get("chat")
+        return bool(
+            isinstance(user, dict)
+            and isinstance(chat, dict)
+            and isinstance(user.get("id"), int)
+            and not isinstance(user.get("id"), bool)
+            and isinstance(chat.get("id"), int)
+            and not isinstance(chat.get("id"), bool)
+        )
+
+    @staticmethod
+    def _valid_callback(callback: Any) -> bool:
+        if not isinstance(callback, dict):
+            return False
+        user = callback.get("from")
+        message = callback.get("message")
+        chat = message.get("chat") if isinstance(message, dict) else None
+        return bool(
+            isinstance(callback.get("id"), str)
+            and isinstance(callback.get("data"), str)
+            and isinstance(user, dict)
+            and isinstance(user.get("id"), int)
+            and not isinstance(user.get("id"), bool)
+            and isinstance(chat, dict)
+            and isinstance(chat.get("id"), int)
+            and not isinstance(chat.get("id"), bool)
+        )

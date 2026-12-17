@@ -1,11 +1,15 @@
 from datetime import date, datetime
 
+import pytest
+import requests
 from fastapi.testclient import TestClient
 
 from app import create_app
 from riax_bot.config import Settings
+from riax_bot.database import DatabaseError
 from riax_bot.dates import next_birthday, upcoming_members
 from riax_bot.service import BotService
+from riax_bot.telegram import TelegramClient, TelegramError
 from tests.fakes import FakeRepository, FakeTelegram
 
 
@@ -44,6 +48,42 @@ def test_health_webhook_auth_and_cron_auth():
     assert client.post("/api/webhook", headers={"X-Telegram-Bot-Api-Secret-Token": "webhook"}, json={"update_id": 1}).status_code == 200
     assert client.get("/api/reminder").status_code == 401
     assert client.get("/api/reminder", headers={"Authorization": "Bearer cron"}).status_code == 200
+
+
+def test_webhook_rejects_invalid_json_and_ignores_malformed_updates():
+    settings, repo, telegram, _ = make_runtime()
+    client = TestClient(create_app(settings, repo, telegram))
+    headers = {"X-Telegram-Bot-Api-Secret-Token": "webhook"}
+    assert client.post("/api/webhook", headers=headers, content=b"").status_code == 400
+    assert client.post("/api/webhook", headers=headers, json=[]).status_code == 400
+    response = client.post(
+        "/api/webhook",
+        headers=headers,
+        json={"update_id": 7, "message": {}},
+    )
+    assert response.status_code == 200
+    assert 7 not in repo.updates
+    assert telegram.messages == []
+
+
+def test_supabase_failure_returns_visible_uzbek_notice_without_authorizing_user():
+    settings, _, telegram, _ = make_runtime()
+
+    class UnavailableRepository(FakeRepository):
+        def claim_update(self, update_id):
+            raise DatabaseError("Supabase POST processed_updates failed (503)", 503)
+
+    client = TestClient(create_app(settings, UnavailableRepository(), telegram))
+    response = client.post(
+        "/api/webhook",
+        headers={"X-Telegram-Bot-Api-Secret-Token": "webhook"},
+        json=message(8, 10, "/start"),
+    )
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "degraded": True}
+    assert len(telegram.messages) == 1
+    assert "Xizmat vaqtincha mavjud emas" in telegram.messages[0]["text"]
+    assert "xush kelibsiz" not in telegram.messages[0]["text"]
 
 
 def test_registration_and_admin_approval():
@@ -148,6 +188,83 @@ def test_duplicate_update_processed_once():
     service.process_update(update)
     service.process_update(update)
     assert len(telegram.messages) == 1
+
+
+def test_failed_update_is_released_and_can_be_retried():
+    settings, repo, _, _ = make_runtime()
+    approved_member(repo)
+
+    class FailOnceTelegram(FakeTelegram):
+        def __init__(self):
+            super().__init__()
+            self.attempts = 0
+
+        def send_message(self, chat_id, text, reply_markup=None, parse_mode="HTML"):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise TelegramError("Telegram sendMessage so‘rovi bajarilmadi")
+            return super().send_message(chat_id, text, reply_markup, parse_mode)
+
+    telegram = FailOnceTelegram()
+    service = BotService(settings, repo, telegram)
+    update = message(9, 10, "/start")
+    with pytest.raises(TelegramError):
+        service.process_update(update)
+    assert 9 not in repo.updates
+    service.process_update(update)
+    assert telegram.attempts == 2
+    assert len(telegram.messages) == 1
+
+
+def test_start_survives_conversation_state_cleanup_failure_for_approved_member():
+    settings, repo, telegram, _ = make_runtime()
+    approved_member(repo)
+
+    def unavailable_clear_state(_telegram_id):
+        raise DatabaseError("Supabase DELETE conversation_states failed (404)", 404)
+
+    repo.clear_state = unavailable_clear_state
+    BotService(settings, repo, telegram).process_update(message(10, 10, "/start"))
+    assert "Assalomu alaykum, aziz hamkasb" in telegram.messages[-1]["text"]
+    assert "Tug‘ilgan kunlar ro‘yxati" in telegram.messages[-1]["text"]
+
+
+def test_telegram_send_message_payload_and_sanitized_network_error():
+    class Response:
+        ok = True
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"ok": True, "result": {"message_id": 1}}
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+
+        def post(self, url, json, timeout):
+            self.calls.append((url, json, timeout))
+            return Response()
+
+    client = TelegramClient("secret-token")
+    client.session = Session()
+    result = client.send_message(10, "Salom", {"keyboard": [["Test"]]})
+    assert result["ok"] is True
+    _, payload, timeout = client.session.calls[0]
+    assert payload["chat_id"] == 10
+    assert payload["text"] == "Salom"
+    assert payload["reply_markup"] == {"keyboard": [["Test"]]}
+    assert timeout == 15
+
+    class FailedSession:
+        @staticmethod
+        def post(url, json, timeout):
+            raise requests.ConnectionError(f"failed to connect to {url}")
+
+    client.session = FailedSession()
+    with pytest.raises(TelegramError) as exc_info:
+        client.send_message(10, "Salom")
+    assert "secret-token" not in str(exc_info.value)
 
 
 def test_admin_creates_edits_closes_and_activates_collection():

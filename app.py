@@ -8,13 +8,28 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from riax_bot.config import ConfigurationError, Settings
-from riax_bot.database import SupabaseRepository
+from riax_bot.database import DatabaseError, SupabaseRepository
 from riax_bot.service import BotService
-from riax_bot.telegram import TelegramClient
+from riax_bot.telegram import TelegramClient, TelegramError
 
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("riax-birthday")
+
+SERVICE_UNAVAILABLE_MESSAGE = (
+    "⚠️ Xizmat vaqtincha mavjud emas. "
+    "Iltimos, birozdan so‘ng /start buyrug‘ini qayta yuboring."
+)
+
+
+def _update_chat_id(update: dict[str, Any]) -> int | None:
+    message = update.get("message")
+    if not isinstance(message, dict):
+        callback = update.get("callback_query")
+        message = callback.get("message") if isinstance(callback, dict) else None
+    chat = message.get("chat") if isinstance(message, dict) else None
+    chat_id = chat.get("id") if isinstance(chat, dict) else None
+    return chat_id if isinstance(chat_id, int) and not isinstance(chat_id, bool) else None
 
 
 def create_app(
@@ -82,6 +97,23 @@ def create_app(
             raise HTTPException(status_code=400, detail="Invalid update")
         try:
             service.process_update(body)
+        except DatabaseError as exc:
+            logger.error("Supabase unavailable while processing update: %s", exc)
+            chat_id = _update_chat_id(body)
+            if chat_id is not None:
+                try:
+                    service.telegram.send_message(chat_id, SERVICE_UNAVAILABLE_MESSAGE)
+                except TelegramError as telegram_exc:
+                    logger.error(
+                        "Could not send service-unavailable notice: %s", telegram_exc
+                    )
+                    raise HTTPException(
+                        status_code=502, detail="Telegram delivery failed"
+                    )
+            return JSONResponse({"ok": True, "degraded": True})
+        except TelegramError as exc:
+            logger.error("Telegram delivery failed while processing update: %s", exc)
+            raise HTTPException(status_code=502, detail="Telegram delivery failed")
         except Exception:
             logger.exception("Telegram update processing failed")
             raise HTTPException(status_code=500, detail="Update processing failed")

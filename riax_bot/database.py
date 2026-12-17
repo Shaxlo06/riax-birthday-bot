@@ -53,14 +53,17 @@ class SupabaseRepository:
         headers = dict(self.headers)
         if prefer:
             headers["Prefer"] = prefer
-        response = self.session.request(
-            method,
-            f"{self.base_url}/{path.lstrip('/')}",
-            headers=headers,
-            params=params,
-            json=payload,
-            timeout=20,
-        )
+        try:
+            response = self.session.request(
+                method,
+                f"{self.base_url}/{path.lstrip('/')}",
+                headers=headers,
+                params=params,
+                json=payload,
+                timeout=20,
+            )
+        except requests.RequestException:
+            raise DatabaseError(f"Supabase {method} {path} request failed") from None
         if not response.ok:
             raise DatabaseError(
                 f"Supabase {method} {path} failed ({response.status_code})",
@@ -93,6 +96,8 @@ class SupabaseRepository:
 
     def _insert(self, table: str, row: dict[str, Any]) -> dict[str, Any]:
         data = self._request("POST", table, payload=row, prefer="return=representation") or []
+        if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+            raise DatabaseError(f"Supabase POST {table} returned no row")
         return data[0]
 
     def _update(
@@ -118,6 +123,8 @@ class SupabaseRepository:
         )
 
     def get_member_by_telegram(self, telegram_id: int) -> dict[str, Any] | None:
+        if isinstance(telegram_id, bool) or not isinstance(telegram_id, int):
+            return None
         return self._first(self._select("members", {"telegram_id": telegram_id}, limit=1))
 
     def get_member(self, member_id: Any) -> dict[str, Any] | None:
@@ -170,9 +177,13 @@ class SupabaseRepository:
         )
 
     def clear_state(self, telegram_id: int) -> None:
+        if isinstance(telegram_id, bool) or not isinstance(telegram_id, int):
+            return
         self._delete("conversation_states", {"telegram_id": telegram_id})
 
     def claim_update(self, update_id: int) -> bool:
+        if isinstance(update_id, bool) or not isinstance(update_id, int):
+            return False
         try:
             self._insert("processed_updates", {"update_id": update_id, "processed_at": utc_now()})
             return True

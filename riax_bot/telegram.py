@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import io
+import logging
 from typing import Any
 
 import requests
+
+
+logger = logging.getLogger(__name__)
 
 
 class TelegramError(RuntimeError):
@@ -17,15 +21,37 @@ class TelegramClient:
         self.session = requests.Session()
 
     def _call(self, method: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        response = self.session.post(
-            f"{self.base_url}/{method}", json=payload or {}, timeout=self.timeout
-        )
+        try:
+            response = self.session.post(
+                f"{self.base_url}/{method}", json=payload or {}, timeout=self.timeout
+            )
+        except requests.RequestException:
+            logger.error("Telegram API request failed: method=%s", method)
+            raise TelegramError(f"Telegram {method} so‘rovi bajarilmadi") from None
         try:
             body = response.json()
-        except ValueError as exc:
-            raise TelegramError(f"Telegram {method} noto‘g‘ri javob qaytardi") from exc
-        if not response.ok or not body.get("ok"):
+        except ValueError:
+            logger.error(
+                "Telegram API returned invalid JSON: method=%s status=%s",
+                method,
+                response.status_code,
+            )
+            raise TelegramError(f"Telegram {method} noto‘g‘ri javob qaytardi") from None
+        if not isinstance(body, dict):
+            logger.error(
+                "Telegram API returned an invalid payload: method=%s status=%s",
+                method,
+                response.status_code,
+            )
+            raise TelegramError(f"Telegram {method} noto‘g‘ri javob qaytardi")
+        if not response.ok or body.get("ok") is not True:
             description = str(body.get("description", "Telegram API xatosi"))[:300]
+            logger.warning(
+                "Telegram API rejected request: method=%s status=%s description=%s",
+                method,
+                response.status_code,
+                description,
+            )
             raise TelegramError(f"Telegram {method}: {description}")
         return body
 
