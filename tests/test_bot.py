@@ -1,13 +1,17 @@
 from datetime import date, datetime
+import io
 
 import pytest
 import requests
 from fastapi.testclient import TestClient
+from openpyxl import Workbook
 
 from app import create_app
 from riax_bot.config import Settings
+from riax_bot.billing import collection_amount, period_for_day, scheduled_entries
 from riax_bot.database import DatabaseError, SupabaseRepository
 from riax_bot.dates import next_birthday, upcoming_members
+from riax_bot.excel_io import parse_schedule_xlsx
 from riax_bot.service import BotService
 from riax_bot.telegram import TelegramClient, TelegramError
 from tests.fakes import FakeRepository, FakeTelegram
@@ -89,11 +93,15 @@ def test_supabase_failure_returns_visible_uzbek_notice_without_authorizing_user(
 def test_registration_and_admin_approval():
     _, repo, telegram, service = make_runtime()
     service.process_update(message(1, 10, "/start"))
-    service.process_update(message(2, 10, "Madina Karimova"))
-    service.process_update(message(3, 10, "14.03.1992"))
+    service.process_update(callback(2, 10, "register:yes"))
+    service.process_update(message(3, 10, "Madina Karimova"))
+    service.process_update(message(4, 10, "14.03.1992"))
+    assert len(repo.members) == 0
+    assert "Ma’lumotlaringizni tekshiring" in telegram.messages[-1]["text"]
+    service.process_update(callback(5, 10, "register:confirm"))
     assert len(repo.members) == 1
     assert repo.members[0]["is_active"] is False
-    service.process_update(callback(4, 999, f"member:approve:{repo.members[0]['id']}"))
+    service.process_update(callback(6, 999, f"member:approve:{repo.members[0]['id']}"))
     assert repo.members[0]["is_active"] is True
     assert any("tasdiqlandi" in item["text"] for item in telegram.messages)
 
@@ -106,18 +114,68 @@ def test_birthday_calculation_handles_annual_recurrence_and_leap_day():
     assert result[0][2] == 2
 
 
-def test_all_five_commands_produce_real_responses():
+def test_all_commands_produce_real_responses():
     _, repo, telegram, service = make_runtime()
     member = approved_member(repo, birthday="1990-12-20")
     repo.settings["payment_card"] = {"number": "8600 0000 0000 0000", "holder": "Test"}
     repo.create_collection({"title": "Dekabr", "birthday_member_id": 99, "birthday_member_ids": [99], "amount": 100, "deadline": "2026-12-20", "reminder_date": "2026-12-16", "status": "active", "exclude_celebrants": True})
-    for index, command in enumerate(["/start", "/birthdays", "/payment", "/history", "/calendar"], start=1):
+    for index, command in enumerate(["/start", "/birthdays", "/payment", "/status", "/history", "/calendar", "/profile"], start=1):
         service.process_update(message(index, 10, command))
     all_text = "\n".join(item["text"] for item in telegram.messages)
     assert "RIAX Birthday" in all_text
-    assert "Yaqinlashayotgan" in all_text
+    assert "OYIDAGI TUG‘ILGAN KUNLAR" in all_text
     assert "Dekabr" in all_text
     assert "To‘lovlar tarixi" in all_text
+    assert "MENING TO‘LOV HOLATIM" in all_text
+    assert "MENING MA’LUMOTLARIM" in all_text
+
+
+def test_no_registration_choice_keeps_user_inactive_and_restartable():
+    _, repo, telegram, service = make_runtime()
+    service.process_update(message(1, 10, "/start"))
+    service.process_update(callback(2, 10, "register:no"))
+    assert not repo.members
+    assert "E’tiboringiz uchun tashakkur" in telegram.messages[-1]["text"]
+    service.process_update(message(3, 10, "/start"))
+    assert "ishtirok etasizmi" in telegram.messages[-1]["text"]
+
+
+def test_period_boundaries_and_whole_soum_calculation():
+    assert period_for_day(15) == 1
+    assert period_for_day(16) == 2
+    assert collection_amount(0, 101_000) == 0
+    assert collection_amount(2, 101_000) == 202_000
+    assert collection_amount(4, 101_000) == 404_000
+    entries = [
+        {"full_name": "A", "birth_day": 15, "birth_month": 2, "is_active": True},
+        {"full_name": "B", "birth_day": 16, "birth_month": 2, "is_active": True},
+        {"full_name": "C", "birth_day": 29, "birth_month": 2, "is_active": True},
+    ]
+    assert [row["full_name"] for row in scheduled_entries(entries, 2028, 2, 1)] == ["A"]
+    assert [row["full_name"] for row in scheduled_entries(entries, 2028, 2, 2)] == ["B", "C"]
+
+
+def test_excel_schedule_import_parser_accepts_missing_year_without_inventing_it():
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["F.I.Sh.", "Kun", "Oy"])
+    sheet.append(["Madina Karimova", 15, 5])
+    output = io.BytesIO()
+    workbook.save(output)
+    rows = parse_schedule_xlsx(output.getvalue())
+    assert rows[0]["birth_day"] == 15
+    assert rows[0]["birth_month"] == 5
+    assert rows[0]["birth_year"] is None
+
+
+def test_automatic_collections_only_on_5_and_15_and_skip_empty_period():
+    settings, repo, _, service = make_runtime()
+    approved_member(repo, 10, "1990-01-08")
+    repo.settings.update({"automation_enabled": True, "default_amount": 101_000})
+    first = service.reminders.ensure_period_collection(date(2027, 1, 5))
+    assert first and first["amount"] == 101_000 and first["collection_period"] == 1
+    assert service.reminders.ensure_period_collection(date(2027, 1, 6)) is None
+    assert service.reminders.ensure_period_collection(date(2027, 1, 15)) is None
 
 
 def test_receipt_submission_and_approval_rejection():

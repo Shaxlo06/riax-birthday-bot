@@ -5,6 +5,8 @@ from typing import Any
 
 import requests
 
+from .billing import normalize_name
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -138,6 +140,9 @@ class SupabaseRepository:
     def list_active_members(self) -> list[dict[str, Any]]:
         return self._select("members", {"is_active": True}, order="full_name")
 
+    def list_members(self) -> list[dict[str, Any]]:
+        return self._select("members", order="full_name")
+
     def list_pending_members(self) -> list[dict[str, Any]]:
         return self._select(
             "members",
@@ -160,6 +165,40 @@ class SupabaseRepository:
                 "requested_at": utc_now(),
             },
         )
+
+    def request_registration(
+        self, telegram_id: int, full_name: str, birthday: str
+    ) -> tuple[dict[str, Any], str]:
+        """Link an exact annual-calendar match, otherwise keep it for admin review."""
+        parsed = datetime.fromisoformat(birthday).date()
+        normalized = normalize_name(full_name)
+        matches = [
+            row
+            for row in self.list_birthday_entries(active_only=False)
+            if row.get("normalized_name") == normalized
+            and int(row.get("birth_day") or 0) == parsed.day
+            and int(row.get("birth_month") or 0) == parsed.month
+        ]
+        if len(matches) == 1 and matches[0].get("linked_member_id"):
+            existing = self.get_member(matches[0]["linked_member_id"])
+            if existing and not existing.get("telegram_id"):
+                updated = self.update_member(
+                    existing["id"],
+                    {
+                        "telegram_id": telegram_id,
+                        "full_name": full_name,
+                        "birthday": birthday,
+                        "is_active": False,
+                        "approval_status": "pending",
+                        "requested_at": utc_now(),
+                    },
+                )
+                return updated or existing, "linked"
+        member = self.create_pending_member(telegram_id, full_name, birthday)
+        if len(matches) == 1 and not matches[0].get("linked_member_id"):
+            self.link_birthday_entry(matches[0]["id"], member["id"])
+            return member, "linked"
+        return member, "ambiguous" if matches else "unmatched"
 
     def update_member(self, member_id: Any, values: dict[str, Any]) -> dict[str, Any] | None:
         return self._update("members", {"id": member_id}, {**values, "updated_at": utc_now()})
@@ -209,9 +248,95 @@ class SupabaseRepository:
             "bot_settings", {"key": key, "value": value, "updated_at": utc_now()}, "key"
         )
 
+    def list_birthday_entries(self, active_only: bool = True) -> list[dict[str, Any]]:
+        filters = {"is_active": True} if active_only else None
+        return self._select("annual_birthdays", filters, order="birth_month")
+
+    def get_birthday_entry(self, birthday_id: Any) -> dict[str, Any] | None:
+        return self._first(self._select("annual_birthdays", {"id": birthday_id}, limit=1))
+
+    def link_birthday_entry(self, birthday_id: Any, member_id: Any) -> None:
+        self._update(
+            "annual_birthdays",
+            {"id": birthday_id},
+            {"linked_member_id": str(member_id), "updated_at": utc_now()},
+        )
+
+    def import_birthday_entries(
+        self, rows: list[dict[str, Any]], file_name: str, imported_by: int
+    ) -> dict[str, int]:
+        created = updated = 0
+        for row in rows:
+            filters = {
+                "normalized_name": row["normalized_name"],
+                "birth_day": row["birth_day"],
+                "birth_month": row["birth_month"],
+            }
+            existing = self._first(self._select("annual_birthdays", filters, limit=1))
+            values = {
+                "full_name": row["full_name"],
+                "normalized_name": row["normalized_name"],
+                "birth_day": row["birth_day"],
+                "birth_month": row["birth_month"],
+                "birth_year": row.get("birth_year"),
+                "is_active": True,
+                "source": "excel",
+                "updated_at": utc_now(),
+            }
+            if existing:
+                self._update("annual_birthdays", {"id": existing["id"]}, values)
+                updated += 1
+            else:
+                self._insert("annual_birthdays", values)
+                created += 1
+        self._insert(
+            "schedule_imports",
+            {
+                "file_name": file_name[:255],
+                "imported_by": imported_by,
+                "row_count": len(rows),
+                "status": "confirmed",
+                "confirmed_at": utc_now(),
+            },
+        )
+        return {"created": created, "updated": updated}
+
     def list_collections(self, status: str | None = None) -> list[dict[str, Any]]:
         filters = {"status": status} if status else None
         return self._select("collections", filters, order="deadline", desc=True)
+
+    def list_month_collections(
+        self, year: int, month: int, *, test_mode: bool = False
+    ) -> list[dict[str, Any]]:
+        return self._select(
+            "collections",
+            {
+                "collection_year": year,
+                "collection_month": month,
+                "test_mode": test_mode,
+            },
+            order="collection_period",
+        )
+
+    def ensure_automatic_collection(self, values: dict[str, Any]) -> dict[str, Any]:
+        filters = {
+            "collection_year": values["collection_year"],
+            "collection_month": values["collection_month"],
+            "collection_period": values["collection_period"],
+            "test_mode": bool(values.get("test_mode", False)),
+        }
+        existing = self._first(self._select("collections", filters, limit=1))
+        if existing:
+            return existing
+        try:
+            return self._insert("collections", values)
+        except DatabaseError as exc:
+            if exc.status_code != 409:
+                raise
+            existing = self._first(self._select("collections", filters, limit=1))
+            if not existing:
+                raise
+            return existing
 
     def get_collection(self, collection_id: Any) -> dict[str, Any] | None:
         return self._first(self._select("collections", {"id": collection_id}, limit=1))
@@ -303,5 +428,27 @@ class SupabaseRepository:
                 "sent_at": utc_now() if success else None,
                 "last_error": (error or "")[:500] or None,
                 "updated_at": utc_now(),
+            },
+        )
+
+    def claim_cron_run(self, run_key: str, local_date: str) -> bool:
+        data = self._request(
+            "POST",
+            "rpc/claim_cron_run",
+            payload={"p_run_key": run_key, "p_local_date": local_date},
+        )
+        return data is True
+
+    def finish_cron_run(
+        self, run_key: str, success: bool, result: dict[str, Any], error: str | None = None
+    ) -> None:
+        self._update(
+            "cron_runs",
+            {"run_key": run_key},
+            {
+                "status": "completed" if success else "failed",
+                "finished_at": utc_now(),
+                "result": result,
+                "last_error": (error or "")[:500] or None,
             },
         )

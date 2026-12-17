@@ -101,3 +101,22 @@ class TelegramClient:
             raise TelegramError("Telegram sendDocument noto‘g‘ri javob qaytardi") from exc
         if not response.ok or not body.get("ok"):
             raise TelegramError(str(body.get("description", "Fayl yuborilmadi"))[:300])
+
+    def download_file(self, file_id: str, max_bytes: int = 5 * 1024 * 1024) -> bytes:
+        body = self._call("getFile", {"file_id": file_id})
+        file_path = ((body.get("result") or {}).get("file_path"))
+        if not file_path:
+            raise TelegramError("Telegram fayl manzilini qaytarmadi")
+        try:
+            response = self.session.get(
+                f"{self.base_url.replace('/bot', '/file/bot')}/{file_path}", timeout=30
+            )
+            response.raise_for_status()
+        except requests.RequestException:
+            raise TelegramError("Telegram faylini yuklab bo‘lmadi") from None
+        if len(response.content) > max_bytes:
+            raise TelegramError("Fayl hajmi ruxsat etilgan chegaradan katta")
+        return response.content
+
+    def set_commands(self, commands: list[dict[str, str]]) -> None:
+        self._call("setMyCommands", {"commands": commands, "language_code": "uz"})

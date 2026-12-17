@@ -1,12 +1,13 @@
 # RIAX Birthday
 
-RIAX kafedrasi xodimlari uchun tug‘ilgan kun, badal va eslatmalarni boshqaruvchi Telegram bot.
+RIAX kafedrasi xodimlari uchun tug‘ilgan kun, to‘lov va eslatmalarni boshqaruvchi Telegram bot.
 
 ## Arxitektura
 
 - `app.py` — Vercel aniqlaydigan yagona FastAPI ASGI entrypoint.
 - `riax_bot/` — Telegram, Supabase PostgREST, bot oqimlari va cron logikasi.
-- `supabase/migrations/001_riax_bot_runtime.sql` — mavjud ma’lumotlarni o‘chirmaydigan idempotent migration.
+- `supabase/migrations/001_riax_bot_runtime.sql` — serverless runtime uchun asosiy qo‘shimchalar.
+- `supabase/migrations/002_billing_calendar.sql` — yillik jadval, davriy to‘lov, audit va cron deduplikatsiyasi.
 - `vercel.json` — Hobby rejaga mos kuniga bir marta cron (`04:00 UTC = 09:00 Asia/Tashkent`).
 
 Vercel’da Root Directory bo‘sh qolishi kerak. Framework Preset `Other` yoki auto-detection bo‘lishi mumkin. Eski `api/*.py` build/route qoidalari ishlatilmaydi.
@@ -26,7 +27,7 @@ Qiymatlarni `.env` yoki Git tarixiga kiritmang.
 
 ## Supabase
 
-Avval Supabase SQL Editor’da [migration](supabase/migrations/001_riax_bot_runtime.sql) faylini bajaring. Migration mavjud `members`, `collections`, `payments`, `reminders` jadvallarini yoki ularning ma’lumotlarini o‘chirmaydi va RLS’ni o‘chirmaydi.
+Migratsiyalar tartib bilan bajariladi. Ular mavjud `members`, `collections`, `payments`, `reminders` jadvallarini yoki ularning ma’lumotlarini o‘chirmaydi va RLS’ni o‘chirmaydi. Ommaviy avtomatik eslatmalar administrator sinovidan keyin paneldan yoqiladi.
 
 ## Lokal test
 

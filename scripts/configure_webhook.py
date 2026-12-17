@@ -38,6 +38,26 @@ def main() -> int:
         if not response.json().get("ok"):
             print("Telegram webhook sozlanmadi.")
             return 1
+        commands_response = requests.post(
+            f"{api}/setMyCommands",
+            json={
+                "language_code": "uz",
+                "commands": [
+                    {"command": "start", "description": "🌸 Botni ishga tushirish"},
+                    {"command": "birthdays", "description": "🎂 Tug‘ilgan kunlar"},
+                    {"command": "payment", "description": "💳 To‘lovlar"},
+                    {"command": "status", "description": "📊 Mening to‘lov holatim"},
+                    {"command": "history", "description": "📋 To‘lovlar tarixi"},
+                    {"command": "calendar", "description": "📅 Tug‘ilgan kunlar ro‘yxati"},
+                    {"command": "profile", "description": "👤 Mening ma’lumotlarim"},
+                ],
+            },
+            timeout=20,
+        )
+        commands_response.raise_for_status()
+        if not commands_response.json().get("ok"):
+            print("Telegram command menyusi yangilanmadi.")
+            return 1
         info_response = requests.get(f"{api}/getWebhookInfo", timeout=20)
         info_response.raise_for_status()
     except requests.RequestException:

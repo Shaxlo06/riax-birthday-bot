@@ -4,6 +4,8 @@ from copy import deepcopy
 from datetime import datetime
 from typing import Any
 
+from riax_bot.billing import normalize_name
+
 
 class FakeTelegram:
     def __init__(self) -> None:
@@ -11,6 +13,7 @@ class FakeTelegram:
         self.callbacks: list[str] = []
         self.copies: list[tuple[int, int, int]] = []
         self.documents: list[tuple[int, str]] = []
+        self.files: dict[str, bytes] = {}
 
     def send_message(self, chat_id: Any, text: str, reply_markup=None, parse_mode="HTML"):
         self.messages.append({"chat_id": chat_id, "text": text, "reply_markup": reply_markup})
@@ -26,6 +29,9 @@ class FakeTelegram:
         assert content.startswith(b"PK")
         self.documents.append((chat_id, filename))
 
+    def download_file(self, file_id: str, max_bytes: int = 5 * 1024 * 1024) -> bytes:
+        return self.files[file_id]
+
 
 class FakeRepository:
     def __init__(self) -> None:
@@ -34,9 +40,11 @@ class FakeRepository:
         self.settings: dict[str, Any] = {}
         self.collections: list[dict[str, Any]] = []
         self.payments: list[dict[str, Any]] = []
+        self.birthdays: list[dict[str, Any]] = []
         self.updates: set[int] = set()
         self.deliveries: dict[str, str] = {}
-        self._ids = {"member": 0, "collection": 0, "payment": 0}
+        self.cron_runs: dict[str, str] = {}
+        self._ids = {"member": 0, "collection": 0, "payment": 0, "birthday": 0}
 
     def _id(self, kind: str) -> int:
         self._ids[kind] += 1
@@ -51,13 +59,21 @@ class FakeRepository:
     def list_active_members(self):
         return sorted([m for m in self.members if m.get("is_active")], key=lambda m: m["full_name"])
 
+    def list_members(self):
+        return deepcopy(self.members)
+
     def list_pending_members(self):
         return [m for m in self.members if not m.get("is_active") and m.get("approval_status") == "pending"]
 
     def create_pending_member(self, telegram_id, full_name, birthday):
         row = {"id": self._id("member"), "telegram_id": telegram_id, "full_name": full_name, "birthday": birthday, "is_active": False, "approval_status": "pending"}
         self.members.append(row)
+        parsed = datetime.fromisoformat(birthday)
+        self.birthdays.append({"id": self._id("birthday"), "full_name": full_name, "normalized_name": normalize_name(full_name), "birth_day": parsed.day, "birth_month": parsed.month, "birth_year": parsed.year, "linked_member_id": row["id"], "is_active": True})
         return row
+
+    def request_registration(self, telegram_id, full_name, birthday):
+        return self.create_pending_member(telegram_id, full_name, birthday), "linked"
 
     def update_member(self, member_id, values):
         row = self.get_member(member_id)
@@ -89,11 +105,43 @@ class FakeRepository:
     def set_setting(self, key, value):
         self.settings[key] = deepcopy(value)
 
+    def list_birthday_entries(self, active_only=True):
+        rows = self.birthdays
+        if active_only:
+            rows = [row for row in rows if row.get("is_active", True)]
+        return deepcopy(rows)
+
+    def get_birthday_entry(self, birthday_id):
+        row = next((row for row in self.birthdays if str(row["id"]) == str(birthday_id)), None)
+        return deepcopy(row) if row else None
+
+    def link_birthday_entry(self, birthday_id, member_id):
+        row = next(row for row in self.birthdays if str(row["id"]) == str(birthday_id))
+        row["linked_member_id"] = member_id
+
+    def import_birthday_entries(self, rows, file_name, imported_by):
+        created = 0
+        for values in rows:
+            existing = next((row for row in self.birthdays if row["normalized_name"] == values["normalized_name"] and row["birth_day"] == values["birth_day"] and row["birth_month"] == values["birth_month"]), None)
+            if existing:
+                existing.update(values)
+            else:
+                self.birthdays.append({"id": self._id("birthday"), "is_active": True, **deepcopy(values)})
+                created += 1
+        return {"created": created, "updated": len(rows) - created}
+
     def list_collections(self, status=None):
         rows = self.collections
         if status:
             rows = [row for row in rows if row.get("status") == status]
         return deepcopy(rows)
+
+    def list_month_collections(self, year, month, test_mode=False):
+        return deepcopy([row for row in self.collections if row.get("collection_year") == year and row.get("collection_month") == month and bool(row.get("test_mode", False)) == test_mode])
+
+    def ensure_automatic_collection(self, values):
+        existing = next((row for row in self.collections if row.get("collection_year") == values["collection_year"] and row.get("collection_month") == values["collection_month"] and row.get("collection_period") == values["collection_period"] and bool(row.get("test_mode", False)) == bool(values.get("test_mode", False))), None)
+        return existing or self.create_collection(values)
 
     def get_collection(self, collection_id):
         row = next((c for c in self.collections if str(c["id"]) == str(collection_id)), None)
@@ -147,3 +195,12 @@ class FakeRepository:
 
     def finish_delivery(self, dedupe_key, success, error=None):
         self.deliveries[dedupe_key] = "sent" if success else "failed"
+
+    def claim_cron_run(self, run_key, local_date):
+        if self.cron_runs.get(run_key) in ("processing", "completed"):
+            return False
+        self.cron_runs[run_key] = "processing"
+        return True
+
+    def finish_cron_run(self, run_key, success, result, error=None):
+        self.cron_runs[run_key] = "completed" if success else "failed"
