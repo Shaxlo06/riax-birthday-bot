@@ -115,8 +115,26 @@ class ReminderEngine:
             if not chat_id:
                 stats["skipped"] += 1
                 continue
-            payment = self.repo.get_payment(member["id"], collection["id"])
-            if payment and payment.get("status") == "approved":
+            payments = self.repo.payment_items(member["id"], collection["id"])
+            entries = self._birthday_entries(collection)
+            payable_ids = {
+                str(row["id"])
+                for row in entries
+                if not (
+                    bool(collection.get("exclude_celebrants", False))
+                    and str(row.get("linked_member_id")) == str(member.get("id"))
+                )
+            }
+            approved_ids: set[str] = set()
+            legacy_full = False
+            for payment in payments:
+                if payment.get("status") != "approved":
+                    continue
+                linked = {str(value) for value in (payment.get("birthday_ids") or [])}
+                if not linked and payment.get("payment_scope") in (None, "collection"):
+                    legacy_full = True
+                approved_ids.update(linked)
+            if legacy_full or (payable_ids and payable_ids <= approved_ids):
                 stats["skipped"] += 1
                 continue
             key = f"{prefix}:collection:{collection['id']}:member:{member['id']}:{suffix}"

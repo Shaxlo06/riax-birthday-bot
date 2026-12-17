@@ -14,6 +14,7 @@ from .excel_io import ScheduleImportError, parse_schedule_xlsx
 from .keyboards import admin_menu, inline, main_menu, navigation, registration_choice
 from .reminders import ReminderEngine
 from .reports import build_admin_report
+from .telegram import TelegramError
 
 
 logger = logging.getLogger(__name__)
@@ -130,6 +131,100 @@ class BotService:
         birthday = parse_date(member.get("birthday"))
         self._send(chat_id, "👤 <b>MENING MA’LUMOTLARIM</b>\n\n" f"Ism-familiya: {html.escape(str(member.get('full_name', '—')))}\n" f"Tug‘ilgan sana: {birthday.strftime('%d.%m.%Y') if birthday else '—'}\n" "Holati: ✅ Faol", inline(navigation()))
 
+    def _collection_entries(self, collection: dict[str, Any]) -> list[dict[str, Any]]:
+        rows = [
+            self.repo.get_birthday_entry(value)
+            for value in (collection.get("birthday_entry_ids") or [])
+        ]
+        return [row for row in rows if row]
+
+    def _payment_breakdown(
+        self, member: dict[str, Any], collection: dict[str, Any]
+    ) -> tuple[dict[str, str], int, int, bool]:
+        """Calculate per-birthday status without counting overlapping receipts twice."""
+        entries = self._collection_entries(collection)
+        exclude_celebrant = bool(collection.get("exclude_celebrants", False))
+        item_status = {
+            str(row["id"]): (
+                "exempt"
+                if exclude_celebrant and str(row.get("linked_member_id")) == str(member.get("id"))
+                else "unpaid"
+            )
+            for row in entries
+        }
+        payments = self.repo.payment_items(member["id"], collection["id"])
+        rejected = False
+        approved_total = pending_total = 0
+        for payment in sorted(payments, key=lambda row: str(row.get("submitted_at") or row.get("paid_at") or "")):
+            status = str(payment.get("status") or "unpaid")
+            rejected = rejected or status == "rejected"
+            linked = [str(value) for value in (payment.get("birthday_ids") or [])]
+            if not linked and payment.get("payment_scope") == "collection":
+                linked = list(item_status)
+            for birthday_id in linked:
+                if birthday_id not in item_status or item_status[birthday_id] in ("approved", "exempt"):
+                    continue
+                if status == "approved":
+                    item_status[birthday_id] = "approved"
+                elif status == "pending" and item_status[birthday_id] != "approved":
+                    item_status[birthday_id] = "pending"
+                elif status == "rejected" and item_status[birthday_id] == "unpaid":
+                    item_status[birthday_id] = "rejected"
+        unit = integer_amount(collection.get("unit_amount"), DEFAULT_UNIT_AMOUNT)
+        approved_total = sum(unit for status in item_status.values() if status == "approved")
+        pending_total = sum(unit for status in item_status.values() if status == "pending")
+        return item_status, approved_total, pending_total, rejected
+
+    def _collection_totals(
+        self, member: dict[str, Any], collection: dict[str, Any]
+    ) -> tuple[int, int, int]:
+        expected = self.reminders.personal_amount(collection, member)
+        entries = self._collection_entries(collection)
+        if entries:
+            _, approved, pending, _ = self._payment_breakdown(member, collection)
+        else:
+            payments = self.repo.payment_items(member["id"], collection["id"])
+            approved = sum(integer_amount(row.get("amount")) for row in payments if row.get("status") == "approved")
+            pending = sum(integer_amount(row.get("amount")) for row in payments if row.get("status") == "pending")
+        approved = min(expected, approved)
+        pending = min(max(0, expected - approved), pending)
+        return expected, approved, pending
+
+    def _receipt_selection(
+        self, chat_id: int, member: dict[str, Any], collection: dict[str, Any]
+    ) -> None:
+        entries = self._collection_entries(collection)
+        if not entries:
+            amount = self.reminders.personal_amount(collection, member)
+            self.repo.set_state(
+                int(member["telegram_id"]),
+                "payment_receipt_confirm",
+                {"collection_id": collection["id"], "birthday_ids": [], "amount": amount, "payment_scope": "collection"},
+            )
+            self._send(
+                chat_id,
+                f"💰 To‘lov miqdori: <b>{money(amount)} so‘m</b>\n\nTasdiqlaysizmi?",
+                inline([[('✅ Tasdiqlash', f"pay:confirm:{collection['id']}:all")], [('⬅️ Orqaga', 'menu:payment')]]),
+            )
+            return
+        statuses, _, _, _ = self._payment_breakdown(member, collection)
+        eligible = [row for row in entries if statuses.get(str(row["id"])) not in ("approved", "exempt")]
+        if not eligible:
+            self._send(chat_id, "✅ Ushbu yig‘imdagi barcha to‘lovlaringiz tasdiqlangan.")
+            return
+        unit = integer_amount(collection.get("unit_amount"), DEFAULT_UNIT_AMOUNT)
+        rows = [[(f"📎 Qolgan barchasi — {money(unit * len(eligible))} so‘m", f"pay:scope:{collection['id']}:all")]]
+        rows.extend(
+            [(f"🎂 {entry['birth_day']}-{MONTHS[int(entry['birth_month']) - 1].lower()} — {str(entry['full_name'])[:28]}", f"pay:scope:{collection['id']}:{entry['id']}")]
+            for entry in eligible
+        )
+        rows.extend(navigation("menu:payment"))
+        self._send(
+            chat_id,
+            "📎 <b>CHEK YUBORISH</b>\n\nBirgalikdagi qolgan to‘lovni yoki alohida tug‘ilgan kunni tanlang:",
+            inline(rows),
+        )
+
     def _status(self, chat_id: int, member: dict[str, Any], offset: int = 0) -> None:
         today = datetime.now(self.settings.timezone).date()
         absolute = today.year * 12 + today.month - 1 + max(-24, min(24, offset))
@@ -149,16 +244,29 @@ class BotService:
             amount = collection_amount(max(0, len(rows) - (own if exclude else 0)), unit)
             planned += amount
             collection = collections.get(period)
-            payment = self.repo.get_payment(member["id"], collection["id"]) if collection else None
             status = "➖ Ushbu davrda tug‘ilgan kun mavjud emas" if not rows else "🕒 Yig‘im hali boshlanmagan"
             if collection:
-                status_map = {None: "❌ To‘lanmagan", "pending": "⏳ Tasdiqlash kutilmoqda", "approved": "✅ To‘langan", "rejected": "⚠️ Chek rad etilgan"}
-                status = status_map.get(payment.get("status") if payment else None, "❌ To‘lanmagan")
+                item_status, approved, pending, rejected = self._payment_breakdown(member, collection)
+                paid_total += min(amount, approved)
+                pending_total += min(max(0, amount - approved), pending)
+                if amount and approved >= amount:
+                    status = "✅ To‘langan"
+                elif pending:
+                    status = "⏳ Tasdiqlash kutilmoqda"
+                elif rejected:
+                    status = "⚠️ Chek rad etilgan"
+                else:
+                    status = "❌ To‘lanmagan"
                 receipt_buttons.append([(f"📎 {period}-yig‘im uchun chek", f"pay:receipt:{collection['id']}")])
-            if payment and payment.get("status") == "approved": paid_total += integer_amount(payment.get("amount"))
-            if payment and payment.get("status") == "pending": pending_total += integer_amount(payment.get("amount"))
             people = "\n".join(f"{row['birth_day']}-{MONTHS[month - 1].lower()} — {html.escape(str(row['full_name']))}" for row in rows) or "—"
             lines.extend([f"\n🌷 {period}-yig‘im", f"📅 Davr: {start}–{end}-{MONTHS[month - 1].lower()}", f"🎂 Tug‘ilgan kunlar: {len(rows)} ta", f"💐 Tug‘ilgan kun egalari:\n{people}", f"💰 To‘lov miqdori: {money(amount)} so‘m", f"Holati: {status}\n", "━━━━━━━━━━━━━━"])
+            if collection and rows:
+                detail_icons = {"approved": "✅", "pending": "⏳", "rejected": "⚠️", "unpaid": "❌", "exempt": "🎁"}
+                detail_names = {"approved": "To‘langan", "pending": "Tasdiqlash kutilmoqda", "rejected": "Chek rad etilgan", "unpaid": "To‘lanmagan", "exempt": "To‘lovdan ozod qilingan"}
+                lines.append("\n".join(
+                    f"{detail_icons[item_status.get(str(row['id']), 'unpaid')]} {row['birth_day']}-{MONTHS[month - 1].lower()} — {html.escape(str(row['full_name']))} — {money(unit)} so‘m — {detail_names[item_status.get(str(row['id']), 'unpaid')]}"
+                    for row in rows
+                ))
         remaining = max(0, planned - paid_total - pending_total)
         completion = round(paid_total / planned * 100) if planned else 100
         lines.extend([f"\n💵 Oylik jami to‘lov: {money(planned)} so‘m", f"✅ To‘langan: {money(paid_total)} so‘m", f"⏳ Tasdiqlash kutilmoqda: {money(pending_total)} so‘m", f"❌ Qolgan to‘lov: {money(remaining)} so‘m", f"📊 To‘lov bajarilishi: {completion}%"])
@@ -198,19 +306,26 @@ class BotService:
             return
         card = self.repo.get_setting("payment_card", {}) or {}
         for collection in collections:
-            payment = self.repo.get_payment(member["id"], collection["id"])
-            status = PAYMENT_STATUSES.get(payment.get("status") if payment else None, "⏳ To‘lov kutilmoqda")
+            expected, approved, pending = self._collection_totals(member, collection)
+            if expected and approved >= expected:
+                status = "✅ To‘lov tasdiqlandi"
+            elif pending:
+                status = "⏳ Tasdiqlash jarayonida"
+            else:
+                status = "❌ To‘lanmagan"
+            entries = self._collection_entries(collection)
+            people = ", ".join(str(row.get("full_name") or "—") for row in entries) or "—"
             text = (
                 f"💳 <b>{html.escape(str(collection.get('title', 'Yig‘im')))}</b>\n\n"
-                f"💰 To‘lov miqdori: <b>{money(self.reminders.personal_amount(collection, member))} so‘m</b>\n"
+                f"💐 Tug‘ilgan kun egalari: {html.escape(people)}\n"
+                f"💰 To‘lov miqdori: <b>{money(expected)} so‘m</b>\n"
                 f"⏳ Muddat: {html.escape(str(collection.get('deadline') or '—'))}\n"
                 f"💳 Karta: <code>{html.escape(str(card.get('number', '—')))}</code>\n"
                 f"👤 Karta egasi: {html.escape(str(card.get('holder', '—')))}\n"
                 f"📌 Holat: {status}"
             )
-            keyboard = inline(
-                [[("📎 To‘lov chekini yuborish", f"pay:receipt:{collection['id']}")]]
-            )
+            keyboard = self.reminders._keyboard(collection)
+            keyboard["inline_keyboard"].append([{"text": "⬅️ Orqaga", "callback_data": "menu:home"}])
             self._send(chat_id, text, keyboard)
 
     def _history(self, chat_id: int, member: dict[str, Any], period: str = "all") -> None:
@@ -374,6 +489,37 @@ class BotService:
                 ),
             )
 
+    def _unpaid_members(self, collection: dict[str, Any]) -> list[tuple[dict[str, Any], int]]:
+        recipients: list[tuple[dict[str, Any], int]] = []
+        for member in self.repo.list_active_members():
+            if not member.get("telegram_id"):
+                continue
+            expected, approved, pending = self._collection_totals(member, collection)
+            remaining = max(0, expected - approved)
+            if remaining and pending == 0:
+                recipients.append((member, remaining))
+        return recipients
+
+    def _send_unpaid_reminders(self, collection: dict[str, Any]) -> dict[str, int]:
+        card = self.repo.get_setting("payment_card", {}) or {}
+        result = {"sent": 0, "failed": 0}
+        for member, remaining in self._unpaid_members(collection):
+            text = (
+                f"🌸 Hurmatli {html.escape(str(member.get('full_name', 'hamkasb')))}!\n\n"
+                "🎂 Navbatdagi tug‘ilgan kunlar uchun to‘lovingiz hali tasdiqlanmaganini eslatib o‘tamiz.\n\n"
+                f"💰 Qolgan to‘lov: {money(remaining)} so‘m.\n\n"
+                f"💳 Karta raqami: <code>{html.escape(str(card.get('number', '—')))}</code>\n"
+                f"📅 To‘lov muddati: {html.escape(str(collection.get('deadline') or '—'))}\n\n"
+                "💐 E’tiboringiz uchun tashakkur!"
+            )
+            try:
+                self._send(int(member["telegram_id"]), text, self.reminders._keyboard(collection))
+                result["sent"] += 1
+            except TelegramError:
+                logger.warning("Additional reminder delivery failed for one member")
+                result["failed"] += 1
+        return result
+
     def _admin_reminders(self, chat_id: int) -> None:
         collections = self.repo.list_collections()
         if not collections:
@@ -384,6 +530,7 @@ class BotService:
             title = str(item.get("title", "Yig‘im"))[:22]
             if item.get("status") == "active":
                 rows.append([(f"🔔 {title}", f"collection:remind:{item['id']}"), ("🔒", f"collection:close:{item['id']}")])
+                rows.append([("❌ To‘lamaganlarga eslatma", f"collection:unpaid:{item['id']}")])
             else:
                 rows.append([(f"▶️ {title}", f"collection:activate:{item['id']}")])
             rows.append([("✏️ Tahrirlash", f"collection:edit:{item['id']}")])
@@ -576,23 +723,36 @@ class BotService:
             self._send(chat_id, "❌ Noto‘g‘ri to‘lov amali.")
             return
         action, payment_id = match.groups()
-        status = "approved" if action == "approve" else "rejected"
-        payment = self.repo.update_payment(payment_id, status)
+        if action == "reject":
+            payment = self.repo.get_payment_by_id(payment_id)
+            if not payment:
+                self._send(chat_id, "❌ To‘lov topilmadi.")
+                return
+            self.repo.set_state(
+                self.settings.admin_id,
+                "admin_payment_rejection_reason",
+                {"payment_id": payment_id},
+            )
+            self._send(chat_id, "✍️ Chekni rad etish sababini yozing.")
+            return
+        payment = self.repo.update_payment(payment_id, "approved")
         if not payment:
             self._send(chat_id, "❌ To‘lov topilmadi.")
             return
-        self._send(chat_id, "✅ To‘lov tasdiqlandi." if status == "approved" else "❌ To‘lov rad etildi.")
+        self._send(chat_id, "✅ To‘lov tasdiqlandi.")
         member = self.repo.get_member(payment.get("member_id")) or {}
+        collection = self.repo.get_collection(payment.get("collection_id")) or {}
         if member.get("telegram_id"):
             self._send(
                 int(member["telegram_id"]),
-                "✅ To‘lovingiz administrator tomonidan tasdiqlandi."
-                if status == "approved"
-                else "❌ To‘lov chekingiz rad etildi. Iltimos, to‘g‘ri chekni qayta yuboring.",
+                "🌸 To‘lovingiz muvaffaqiyatli tasdiqlandi!\n\n"
+                f"💰 Summa: {money(payment.get('amount'))} so‘m\n"
+                f"📅 Yig‘im: {html.escape(str(collection.get('title', '—')))}\n\n"
+                "💐 E’tiboringiz uchun tashakkur!",
             )
 
     def _collection_callback(self, chat_id: int, data: str) -> None:
-        match = re.fullmatch(r"collection:(remind|close|activate|edit):([A-Za-z0-9_-]+)", data)
+        match = re.fullmatch(r"collection:(remind|close|activate|edit|unpaid|unpaidconfirm):([A-Za-z0-9_-]+)", data)
         if not match:
             self._send(chat_id, "❌ Noto‘g‘ri yig‘im amali.")
             return
@@ -606,6 +766,17 @@ class BotService:
                 collection, datetime.now(self.settings.timezone).date(), manual=True
             )
             self._send(chat_id, f"🔔 Eslatma yakunlandi: {result['sent']} ta yuborildi, {result['skipped']} ta o‘tkazildi.")
+        elif action == "unpaid":
+            recipients = self._unpaid_members(collection)
+            self._send(
+                chat_id,
+                f"📢 <b>TO‘LAMAGANLARGA ESLATMA</b>\n\nQabul qiluvchilar: <b>{len(recipients)} nafar</b>.\n"
+                "Cheki tasdiqlash jarayonidagi xodimlar bu ro‘yxatga kiritilmadi. Yuborishni tasdiqlaysizmi?",
+                inline([[('✅ Yuborish', f"collection:unpaidconfirm:{collection_id}"), ('❌ Bekor qilish', 'admin:reminders')]]),
+            )
+        elif action == "unpaidconfirm":
+            result = self._send_unpaid_reminders(collection)
+            self._send(chat_id, f"✅ Qo‘shimcha eslatma: {result['sent']} ta yuborildi, {result['failed']} ta xatolik.")
         elif action == "edit":
             self._set_admin_state(
                 self.settings.admin_id,
@@ -739,11 +910,50 @@ class BotService:
                 self._send(chat_id, "ℹ️ Chek yuborish uchun xodim sifatida ro‘yxatdan o‘ting.")
                 return
             collection_id = data.rsplit(":", 1)[1]
-            if not self.repo.get_collection(collection_id):
+            collection = self.repo.get_collection(collection_id)
+            if not collection or collection.get("status") != "active":
                 self._send(chat_id, "❌ Yig‘im topilmadi.")
                 return
-            self.repo.set_state(telegram_id, "payment_receipt", {"collection_id": collection_id})
-            self._send(chat_id, "📎 To‘lov chekini rasm yoki hujjat ko‘rinishida yuboring.")
+            self._receipt_selection(chat_id, member, collection)
+        elif data.startswith("pay:scope:"):
+            if not member:
+                self._deny_member(chat_id)
+                return
+            _, _, collection_id, selected_id = data.split(":", 3)
+            collection = self.repo.get_collection(collection_id)
+            if not collection or collection.get("status") != "active":
+                self._send(chat_id, "❌ Yig‘im topilmadi yoki faol emas.")
+                return
+            entries = self._collection_entries(collection)
+            statuses, _, _, _ = self._payment_breakdown(member, collection)
+            eligible = [row for row in entries if statuses.get(str(row["id"])) not in ("approved", "exempt")]
+            selected = eligible if selected_id == "all" else [row for row in eligible if str(row["id"]) == selected_id]
+            if entries and not selected:
+                self._send(chat_id, "✅ Tanlangan to‘lov avval tasdiqlangan yoki topilmadi.")
+                return
+            birthday_ids = [row["id"] for row in selected]
+            unit = integer_amount(collection.get("unit_amount"), DEFAULT_UNIT_AMOUNT)
+            amount = unit * len(selected) if entries else self.reminders.personal_amount(collection, member)
+            scope = "collection" if selected_id == "all" else "birthday"
+            self.repo.set_state(
+                telegram_id,
+                "payment_receipt_confirm",
+                {"collection_id": collection_id, "birthday_ids": birthday_ids, "amount": amount, "payment_scope": scope},
+            )
+            self._send(
+                chat_id,
+                f"💰 To‘lov miqdori: <b>{money(amount)} so‘m</b>\n\nSummani tasdiqlaysizmi?",
+                inline([[('✅ Tasdiqlash', f"pay:confirm:{collection_id}:{selected_id}")], [('⬅️ Orqaga', f"pay:receipt:{collection_id}")]]),
+            )
+        elif data.startswith("pay:confirm:"):
+            state = self.repo.get_state(telegram_id) or {}
+            parts = data.split(":", 3)
+            state_data = state.get("data") or {}
+            if state.get("state") != "payment_receipt_confirm" or str(state_data.get("collection_id")) != parts[2]:
+                self._send(chat_id, "❌ To‘lov tanlovi eskirgan. Qayta tanlang.")
+                return
+            self.repo.set_state(telegram_id, "payment_receipt", state_data)
+            self._send(chat_id, "📎 To‘lov chekini rasm yoki PDF hujjat ko‘rinishida yuboring.")
 
     def _finish_registration(self, chat_id: int, telegram_id: int, state: dict[str, Any], text: str) -> None:
         birthday = valid_birthday_input(text)
@@ -793,6 +1003,10 @@ class BotService:
     def _handle_receipt(self, chat_id: int, message: dict[str, Any], member: dict[str, Any], state: dict[str, Any]) -> None:
         photos = message.get("photo") or []
         document = message.get("document") or {}
+        mime_type = str(document.get("mime_type") or "")
+        if document and mime_type not in ("application/pdf", "image/jpeg", "image/png", "image/webp"):
+            self._send(chat_id, "❌ Chek faqat rasm yoki PDF formatida qabul qilinadi.")
+            return
         file_id = photos[-1].get("file_id") if photos else document.get("file_id")
         if not file_id:
             self._send(chat_id, "❌ Iltimos, chekni rasm yoki hujjat sifatida yuboring.")
@@ -803,21 +1017,34 @@ class BotService:
             self.repo.clear_state(int(message["from"]["id"]))
             self._send(chat_id, "❌ Ushbu yig‘im faol emas.")
             return
-        existing = self.repo.get_payment(member["id"], collection_id)
-        if existing and existing.get("status") == "approved":
-            self.repo.clear_state(int(message["from"]["id"]))
-            self._send(chat_id, "✅ Bu yig‘im bo‘yicha to‘lovingiz allaqachon tasdiqlangan.")
-            return
-        payment = self.repo.save_receipt(member["id"], collection_id, collection.get("amount"), file_id)
+        state_data = state.get("data") or {}
+        amount = integer_amount(state_data.get("amount"), self.reminders.personal_amount(collection, member))
+        birthday_ids = state_data.get("birthday_ids") or []
+        payment_scope = str(state_data.get("payment_scope") or "collection")
+        payment = self.repo.save_receipt(
+            member["id"],
+            collection_id,
+            amount,
+            file_id,
+            birthday_ids=birthday_ids,
+            payment_scope=payment_scope,
+        )
         self.repo.clear_state(int(message["from"]["id"]))
-        self._send(chat_id, "🕓 Chekingiz qabul qilindi va administrator tasdig‘iga yuborildi.")
+        self._send(chat_id, "✅ To‘lov chekingiz qabul qilindi!\n\n⏳ Administrator tasdig‘i kutilmoqda.")
         self.telegram.copy_message(self.settings.admin_id, chat_id, int(message["message_id"]))
+        selected_names = []
+        for birthday_id in birthday_ids:
+            entry = self.repo.get_birthday_entry(birthday_id)
+            if entry:
+                selected_names.append(str(entry.get("full_name") or "—"))
         self._send(
             self.settings.admin_id,
-            "🧾 <b>Yangi to‘lov cheki</b>\n\n"
-            f"👤 {html.escape(str(member.get('full_name', '—')))}\n"
-            f"🎁 {html.escape(str(collection.get('title', '—')))}\n"
-            f"💰 {money(collection.get('amount'))} so‘m",
+            "🔔 <b>YANGI TO‘LOV</b>\n\n"
+            f"👤 Xodim: {html.escape(str(member.get('full_name', '—')))}\n"
+            f"🎂 Yig‘im: {html.escape(str(collection.get('title', '—')))}\n"
+            f"💐 Qamrov: {html.escape(', '.join(selected_names) or 'Butun yig‘im')}\n"
+            f"💰 Summa: {money(amount)} so‘m\n\n"
+            "📎 To‘lov cheki yuqorida biriktirilgan.",
             inline([[("✅ Tasdiqlash", f"payment:approve:{payment['id']}"), ("❌ Rad etish", f"payment:reject:{payment['id']}")]]),
         )
 
@@ -844,7 +1071,27 @@ class BotService:
     def _handle_admin_state(self, chat_id: int, telegram_id: int, state: dict[str, Any], text: str) -> None:
         name = state.get("state")
         try:
-            if name == "admin_schedule":
+            if name == "admin_payment_rejection_reason":
+                reason = text.strip()
+                if not 3 <= len(reason) <= 500:
+                    raise ValueError
+                payment_id = (state.get("data") or {}).get("payment_id")
+                payment = self.repo.update_payment(payment_id, "rejected", reason)
+                if not payment:
+                    raise ValueError
+                member = self.repo.get_member(payment.get("member_id")) or {}
+                collection = self.repo.get_collection(payment.get("collection_id")) or {}
+                if member.get("telegram_id"):
+                    self._send(
+                        int(member["telegram_id"]),
+                        "⚠️ To‘lov chekingiz rad etildi.\n\n"
+                        f"📅 Yig‘im: {html.escape(str(collection.get('title', '—')))}\n"
+                        f"📝 Sabab: {html.escape(reason)}\n\n"
+                        "Iltimos, chekni tuzatib qayta yuboring.",
+                        inline([[('📎 Qayta chek yuborish', f"pay:receipt:{payment['collection_id']}")]]),
+                    )
+                reply = "✅ Chek rad etildi va sabab xodimga yuborildi."
+            elif name == "admin_schedule":
                 days = [int(value.strip()) for value in text.split(",")]
                 if len(days) != 2 or len(set(days)) != 2 or any(day < 1 or day > 31 for day in days):
                     raise ValueError

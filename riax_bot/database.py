@@ -358,25 +358,73 @@ class SupabaseRepository:
             )
         )
 
+    def get_payment_by_id(self, payment_id: Any) -> dict[str, Any] | None:
+        return self._first(self._select("payments", {"id": payment_id}, limit=1))
+
+    def list_payment_birthdays(
+        self, payment_id: Any | None = None, birthday_id: Any | None = None
+    ) -> list[dict[str, Any]]:
+        filters: dict[str, Any] = {}
+        if payment_id is not None:
+            filters["payment_id"] = payment_id
+        if birthday_id is not None:
+            filters["birthday_id"] = birthday_id
+        return self._select("payment_birthdays", filters or None)
+
+    def payment_items(self, member_id: Any, collection_id: Any) -> list[dict[str, Any]]:
+        """Return payments with their linked birthday rows for one employee/period."""
+        rows = self.list_payments(member_id=member_id, collection_id=collection_id)
+        for row in rows:
+            row["birthday_ids"] = [
+                item["birthday_id"]
+                for item in self.list_payment_birthdays(payment_id=row["id"])
+            ]
+        return rows
+
     def save_receipt(
         self,
         member_id: Any,
         collection_id: Any,
         amount: Any,
         receipt_file_id: str,
+        birthday_ids: list[Any] | None = None,
+        payment_scope: str = "collection",
     ) -> dict[str, Any]:
-        existing = self.get_payment(member_id, collection_id)
+        selected = sorted({str(value) for value in (birthday_ids or [])})
+        existing = None
+        for candidate in self.payment_items(member_id, collection_id):
+            linked = sorted(str(value) for value in candidate.get("birthday_ids") or [])
+            if linked == selected and candidate.get("status") != "approved":
+                existing = candidate
+                break
         row = {
             "member_id": member_id,
             "collection_id": collection_id,
             "amount": amount,
             "receipt_file_id": receipt_file_id,
             "status": "pending",
+            "payment_scope": payment_scope,
+            "rejection_reason": None,
+            "submitted_at": utc_now(),
             "paid_at": utc_now(),
         }
         if existing:
-            return self._update("payments", {"id": existing["id"]}, row) or existing
-        return self._insert("payments", row)
+            payment = self._update("payments", {"id": existing["id"]}, row) or existing
+        else:
+            payment = self._insert("payments", row)
+        self._delete("payment_birthdays", {"payment_id": payment["id"]})
+        per_item = int(amount) // len(selected) if selected else int(amount)
+        for birthday_id in selected:
+            self._insert(
+                "payment_birthdays",
+                {
+                    "payment_id": str(payment["id"]),
+                    "birthday_id": int(birthday_id),
+                    "amount": per_item,
+                },
+            )
+        payment["birthday_ids"] = selected
+        return payment
 
     def list_payments(
         self,
@@ -393,9 +441,17 @@ class SupabaseRepository:
             filters["collection_id"] = collection_id
         return self._select("payments", filters, order="paid_at", desc=True)
 
-    def update_payment(self, payment_id: Any, status: str) -> dict[str, Any] | None:
+    def update_payment(
+        self, payment_id: Any, status: str, rejection_reason: str | None = None
+    ) -> dict[str, Any] | None:
         return self._update(
-            "payments", {"id": payment_id}, {"status": status, "reviewed_at": utc_now()}
+            "payments",
+            {"id": payment_id},
+            {
+                "status": status,
+                "rejection_reason": rejection_reason if status == "rejected" else None,
+                "reviewed_at": utc_now(),
+            },
         )
 
     def claim_delivery(

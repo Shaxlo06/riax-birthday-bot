@@ -183,14 +183,57 @@ def test_receipt_submission_and_approval_rejection():
     member = approved_member(repo)
     collection = repo.create_collection({"title": "May", "birthday_member_id": 50, "birthday_member_ids": [50], "amount": 100, "deadline": "2026-05-10", "reminder_date": "2026-05-01", "status": "active", "exclude_celebrants": True})
     service.process_update(callback(1, 10, f"pay:receipt:{collection['id']}"))
-    service.process_update(message(2, 10, photo=[{"file_id": "small"}, {"file_id": "large"}]))
+    service.process_update(callback(2, 10, f"pay:confirm:{collection['id']}:all"))
+    service.process_update(message(3, 10, photo=[{"file_id": "small"}, {"file_id": "large"}]))
     assert repo.payments[0]["receipt_file_id"] == "large"
-    assert telegram.copies == [(999, 10, 2)]
+    assert telegram.copies == [(999, 10, 3)]
     payment_id = repo.payments[0]["id"]
-    service.process_update(callback(3, 999, f"payment:approve:{payment_id}"))
+    service.process_update(callback(4, 999, f"payment:approve:{payment_id}"))
     assert repo.payments[0]["status"] == "approved"
-    service.process_update(callback(4, 999, f"payment:reject:{payment_id}"))
-    assert repo.payments[0]["status"] == "rejected"
+    service.process_update(callback(5, 10, f"pay:receipt:{collection['id']}"))
+    service.process_update(callback(6, 10, f"pay:confirm:{collection['id']}:all"))
+    service.process_update(message(7, 10, document={"file_id": "pdf", "mime_type": "application/pdf"}))
+    rejected_id = repo.payments[-1]["id"]
+    service.process_update(callback(8, 999, f"payment:reject:{rejected_id}"))
+    assert repo.payments[-1]["status"] == "pending"
+    service.process_update(message(9, 999, "Chekdagi summa ko‘rinmayapti"))
+    assert repo.payments[-1]["status"] == "rejected"
+    assert repo.payments[-1]["rejection_reason"] == "Chekdagi summa ko‘rinmayapti"
+    assert "Qayta chek yuborish" in telegram.messages[-2]["reply_markup"]["inline_keyboard"][0][0]["text"]
+
+
+def test_individual_and_combined_receipts_update_only_selected_birthdays():
+    _, repo, telegram, service = make_runtime()
+    member = approved_member(repo, birthday="1990-05-30")
+    first = {"id": repo._id("birthday"), "full_name": "Birinchi Xodim", "birth_day": 8, "birth_month": 5, "linked_member_id": None, "is_active": True}
+    second = {"id": repo._id("birthday"), "full_name": "Ikkinchi Xodim", "birth_day": 12, "birth_month": 5, "linked_member_id": None, "is_active": True}
+    repo.birthdays.extend([first, second])
+    collection = repo.create_collection({
+        "title": "May 1–15", "birthday_entry_ids": [first["id"], second["id"]],
+        "birthday_count": 2, "unit_amount": 101_000, "amount": 202_000,
+        "deadline": "2027-05-15", "status": "active", "exclude_celebrants": False,
+    })
+
+    service.process_update(callback(1, 10, f"pay:receipt:{collection['id']}"))
+    service.process_update(callback(2, 10, f"pay:scope:{collection['id']}:{first['id']}"))
+    service.process_update(callback(3, 10, f"pay:confirm:{collection['id']}:{first['id']}"))
+    service.process_update(message(4, 10, photo=[{"file_id": "first"}]))
+    service.process_update(callback(5, 999, f"payment:approve:{repo.payments[-1]['id']}"))
+    statuses, approved, pending, _ = service._payment_breakdown(member, collection)
+    assert statuses[str(first["id"])] == "approved"
+    assert statuses[str(second["id"])] == "unpaid"
+    assert approved == 101_000 and pending == 0
+
+    service.process_update(callback(6, 10, f"pay:receipt:{collection['id']}"))
+    service.process_update(callback(7, 10, f"pay:scope:{collection['id']}:all"))
+    service.process_update(callback(8, 10, f"pay:confirm:{collection['id']}:all"))
+    service.process_update(message(9, 10, photo=[{"file_id": "remaining"}]))
+    assert repo.payments[-1]["amount"] == 101_000
+    assert repo.payments[-1]["birthday_ids"] == [str(second["id"])]
+    service.process_update(callback(10, 999, f"payment:approve:{repo.payments[-1]['id']}"))
+    statuses, approved, _, _ = service._payment_breakdown(member, collection)
+    assert set(statuses.values()) == {"approved"}
+    assert approved == 202_000
 
 
 def test_history_is_private_and_filtered_to_member():
@@ -230,6 +273,22 @@ def test_scheduled_reminder_is_deduplicated_and_skips_paid_member():
     assert result1["sent"] == 1
     assert result2["sent"] == 0
     assert any(item["chat_id"] == second["telegram_id"] for item in telegram.messages)
+
+
+def test_additional_reminder_previews_count_and_excludes_pending_receipts():
+    _, repo, telegram, service = make_runtime()
+    unpaid = approved_member(repo, 10)
+    pending = approved_member(repo, 11)
+    collection = repo.create_collection({
+        "title": "May yig‘imi", "amount": 101_000, "unit_amount": 101_000,
+        "birthday_count": 1, "deadline": "2027-05-15", "status": "active",
+    })
+    repo.save_receipt(pending["id"], collection["id"], 101_000, "pending")
+    service.process_update(callback(1, 999, f"collection:unpaid:{collection['id']}"))
+    assert "1 nafar" in telegram.messages[-1]["text"]
+    service.process_update(callback(2, 999, f"collection:unpaidconfirm:{collection['id']}"))
+    reminder_chats = [item["chat_id"] for item in telegram.messages if "Qolgan to‘lov" in item["text"]]
+    assert reminder_chats == [unpaid["telegram_id"]]
 
 
 def test_excel_export():

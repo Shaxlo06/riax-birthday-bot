@@ -40,6 +40,7 @@ class FakeRepository:
         self.settings: dict[str, Any] = {}
         self.collections: list[dict[str, Any]] = []
         self.payments: list[dict[str, Any]] = []
+        self.payment_birthdays: list[dict[str, Any]] = []
         self.birthdays: list[dict[str, Any]] = []
         self.updates: set[int] = set()
         self.deliveries: dict[str, str] = {}
@@ -161,14 +162,38 @@ class FakeRepository:
     def get_payment(self, member_id, collection_id):
         return next((p for p in self.payments if str(p["member_id"]) == str(member_id) and str(p["collection_id"]) == str(collection_id)), None)
 
-    def save_receipt(self, member_id, collection_id, amount, receipt_file_id):
-        row = self.get_payment(member_id, collection_id)
-        values = {"member_id": member_id, "collection_id": collection_id, "amount": amount, "receipt_file_id": receipt_file_id, "status": "pending", "paid_at": datetime.now().isoformat()}
+    def get_payment_by_id(self, payment_id):
+        return next((p for p in self.payments if str(p["id"]) == str(payment_id)), None)
+
+    def list_payment_birthdays(self, payment_id=None, birthday_id=None):
+        rows = self.payment_birthdays
+        if payment_id is not None:
+            rows = [row for row in rows if str(row["payment_id"]) == str(payment_id)]
+        if birthday_id is not None:
+            rows = [row for row in rows if str(row["birthday_id"]) == str(birthday_id)]
+        return deepcopy(rows)
+
+    def payment_items(self, member_id, collection_id):
+        rows = self.list_payments(member_id=member_id, collection_id=collection_id)
+        for row in rows:
+            row["birthday_ids"] = [item["birthday_id"] for item in self.list_payment_birthdays(payment_id=row["id"])]
+        return rows
+
+    def save_receipt(self, member_id, collection_id, amount, receipt_file_id, birthday_ids=None, payment_scope="collection"):
+        selected = sorted({str(value) for value in (birthday_ids or [])})
+        row = next((item for item in self.payment_items(member_id, collection_id) if sorted(str(value) for value in item.get("birthday_ids", [])) == selected and item.get("status") != "approved"), None)
+        values = {"member_id": member_id, "collection_id": collection_id, "amount": amount, "receipt_file_id": receipt_file_id, "status": "pending", "payment_scope": payment_scope, "rejection_reason": None, "submitted_at": datetime.now().isoformat(), "paid_at": datetime.now().isoformat()}
         if row:
-            row.update(values)
+            stored = next(item for item in self.payments if str(item["id"]) == str(row["id"]))
+            stored.update(values)
+            row = stored
         else:
             row = {"id": self._id("payment"), **values}
             self.payments.append(row)
+        self.payment_birthdays = [item for item in self.payment_birthdays if str(item["payment_id"]) != str(row["id"])]
+        per_item = int(amount) // len(selected) if selected else int(amount)
+        self.payment_birthdays.extend({"payment_id": row["id"], "birthday_id": value, "amount": per_item} for value in selected)
+        row["birthday_ids"] = selected
         return row
 
     def list_payments(self, member_id=None, status=None, collection_id=None):
@@ -181,10 +206,11 @@ class FakeRepository:
             rows = [p for p in rows if str(p["collection_id"]) == str(collection_id)]
         return deepcopy(rows)
 
-    def update_payment(self, payment_id, status):
+    def update_payment(self, payment_id, status, rejection_reason=None):
         row = next((p for p in self.payments if str(p["id"]) == str(payment_id)), None)
         if row:
             row["status"] = status
+            row["rejection_reason"] = rejection_reason if status == "rejected" else None
         return row
 
     def claim_delivery(self, dedupe_key, kind, collection_id, member_id, chat_id):
