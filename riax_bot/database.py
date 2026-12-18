@@ -312,6 +312,9 @@ class SupabaseRepository:
             },
         )
 
+    def add_audit(self, admin_id: int, action: str, old_value: Any, new_value: Any) -> None:
+        self._insert("audit_logs", {"admin_id": admin_id, "action": action, "old_value": old_value, "new_value": new_value})
+
     # ----- receipts sent through the previous version of the bot ---------
     def get_collection(self, collection_id: Any) -> dict[str, Any] | None:
         return self._first(self._select("collections", {"id": collection_id}, limit=1))

@@ -11,7 +11,7 @@ RIAX kafedrasi xodimlari uchun tug‘ilgan kun, to‘lov va eslatmalarni boshqar
 - `supabase/migrations/003_excel_history_and_fixed_schedule.sql` — oldingi versiya sozlamalari.
 - `supabase/migrations/004_birthday_events_and_payments.sql` — zaxira nusxa, tug‘ilgan kunlar, to‘lovlar va audit jurnali.
 - `riax_bot/ledger.py` — to‘lov holatlarining yagona manbai; `riax_bot/formatting.py` — yagona matn formatteri.
-- `vercel.json` — 15 va 28-sana eslatmalari (`04:00 UTC = 09:00 Asia/Tashkent`).
+- `vercel.json` — 15 va 28-sana eslatmalari (`04:00 UTC = 09:00 Asia/Tashkent`; Hobby tarifida 09:00–09:59 oralig‘ida ishga tushadi).
 
 | Ma’lumot | Jadval |
 |---|---|

@@ -54,6 +54,7 @@ create table if not exists public.birthday_payments (
   amount bigint not null default 0 check (amount >= 0),
   paid_at timestamptz,
   confirmed_by bigint,
+  imported_at timestamptz,
   source text not null default 'bot' check (source in ('bot', 'excel', 'legacy')),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),

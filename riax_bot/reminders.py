@@ -96,7 +96,15 @@ class ReminderEngine:
             return {**result, "duplicate": True}
         try:
             ledger = Ledger(self.repo, today)
-            result.update(self.send_month(ledger, year, month, f"reminder:{today.isoformat()}", "payment_reminder"))
+            for _ in range(2):
+                # The second pass repeats definite failures only: sent and uncertain
+                # deliveries keep their dedupe key and are skipped.
+                stats = self.send_month(ledger, year, month, f"reminder:{today.isoformat()}", "payment_reminder")
+                result["sent"] += stats["sent"]
+                result["uncertain"] += stats["uncertain"]
+                result["failed"] = stats["failed"]
+                if not stats["failed"]:
+                    break
         except Exception as exc:
             self.repo.finish_cron_run(run_key, False, result, type(exc).__name__)
             raise

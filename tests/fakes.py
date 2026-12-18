@@ -147,6 +147,9 @@ class FakeRepository:
         row.update({"status": status, "amount": amount, "confirmed_by": admin_id})
         return deepcopy(row)
 
+    def add_audit(self, admin_id, action, old_value, new_value):
+        self.audit.append({"admin_id": admin_id, "action": action, "old": old_value, "new": new_value})
+
     # old receipts
     def list_payments(self, member_id=None, status=None, collection_id=None):
         return deepcopy([row for row in self.receipts if status in (None, row["status"])])

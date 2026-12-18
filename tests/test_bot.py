@@ -13,6 +13,7 @@ from openpyxl import load_workbook
 from app import create_app
 from riax_bot.config import Settings
 from riax_bot.database import DatabaseError, SupabaseRepository
+from riax_bot.keyboards import MENU_ACTIONS
 from riax_bot.service import BotService, split_message
 from riax_bot.telegram import TelegramClient, TelegramError
 from tests.fakes import FakeRepository, FakeTelegram, link, seed
@@ -79,7 +80,8 @@ def buttons(message):
 
 
 def labels(message):
-    return [button["text"] for button in buttons(message)]
+    rows = (message["reply_markup"] or {}).get("keyboard")
+    return [button["text"] for row in rows for button in row] if rows else [button["text"] for button in buttons(message)]
 
 
 # ----- user screens --------------------------------------------------------
@@ -102,7 +104,7 @@ def test_current_month_birthdays(bot):
 
 def test_all_birthdays_in_one_message_from_september(bot):
     assert bot.press(30, "menu:calendar") == (
-        "🍂 <b>SENTYABR — 1 ta</b>\n\n1. Birinchi Barno — 9-sentyabr\n\n"
+        "🎂 <b>TUG‘ILGAN KUNLAR TAQVIMI</b>\n\n🍂 <b>SENTYABR — 1 ta</b>\n\n1. Birinchi Barno — 9-sentyabr\n\n"
         "🍁 <b>OKTYABR — 0 ta</b>\n\n🍂 <b>NOYABR — 0 ta</b>\n\n"
         "🎄 <b>DEKABR — 2 ta</b>\n\n1. Ikkinchi Intizor — 5-dekabr\n2. Uchinchi Umida — 30-dekabr\n\n"
         "❄️ <b>YANVAR — 1 ta</b>\n\n1. To‘rtinchi Ra’no — 16-yanvar\n\n"
@@ -127,7 +129,6 @@ def test_history_is_immediate_and_hides_future_prepayments(bot):
         "🎄 <b>DEKABR</b>\n\n1. Ikkinchi Intizor — 5-dekabr ✅\n2. Uchinchi Umida — 30-dekabr 🎁"
     )
     assert bot.press(40, "menu:history") == expected
-    assert labels(bot.last) == ["🔙 Asosiy menyu"]
     bot.set_today(date(2027, 1, 1))
     assert bot.press(40, "menu:history") == expected + "\n\n❄️ <b>YANVAR</b>\n\n1. To‘rtinchi Ra’no — 16-yanvar ✅"
 
@@ -143,11 +144,31 @@ def test_buttons_and_commands_of_older_versions_still_answer(bot):
         assert bot.press(30, data).startswith("🌸 Assalomu alaykum!")
     assert bot.press(30, "menu:status:0").startswith("💳")
     assert bot.press(30, "history:year:2026").startswith("📊")
-    assert bot.press(30, "calendar:5").startswith("🍂")
-    for command, start in (("/birthdays", "🎄"), ("/calendar", "🍂"), ("/status", "💳"), ("/history", "📊"), ("/profile", "🌸"), ("salom", "🌸")):
-        assert bot.say(30, command).startswith(start)
+    assert bot.press(30, "calendar:5").startswith("🎂 <b>TUG")
+    for command in ("/birthdays", "/profile", "salom", "👤 Mening profilim"):
+        assert bot.say(30, command).startswith("🌸 Assalomu alaykum!")
     for data in ("admin:cat:payments", "adm:dash:0", "collection:close:1", "settings:toggle:exclude"):
         assert "ADMIN PANEL" in bot.press(ADMIN, data)
+
+
+def test_reply_keyboard_has_two_columns_and_every_button_works(bot):
+    bot.say(ADMIN, "/start")
+    assert [len(row) for row in bot.last["reply_markup"]["keyboard"]] == [2, 2, 1]
+    for text, data in MENU_ACTIONS.items():
+        pressed = bot.press(ADMIN, data)
+        bot.repo.set_state(ADMIN, "admin_amount")
+        assert bot.say(ADMIN, text) == pressed and ADMIN not in bot.repo.states
+    for text in list(MENU_ACTIONS)[:4]:
+        bot.say(30, text)
+        assert len(labels(bot.last)) == 4
+    assert bot.say(30, "⚙️ Admin panel").startswith("🌸 Assalomu alaykum!")
+    assert "ochiq" in bot.say(12345, "💳 Mening to‘lovlarim")
+
+
+def test_registration_texts(bot):
+    assert bot.say(51, "/start") == "🌸 Assalomu alaykum!\n\nSiz tug‘ilgan kun uchun pul yig‘ishda ishtirok etasizmi?"
+    assert labels(bot.last) == ["✅ Ha", "❌ Yo‘q"]
+    assert bot.press(51, "register:no") == "🌸 Bu kafedradagi ayol xodimlarning tug‘ilgan kunlari uchun pul yig‘ishni boshqaruvchi bot."
 
 
 def test_next_period_opens_in_september(bot):
@@ -217,7 +238,8 @@ def test_admin_marks_cancels_and_edits_payment(bot):
     text = bot.press(ADMIN, f"adm:pe:mark:{event}")
     assert text.startswith("🎂 <b>Uchinchi Umida — 30-dekabr</b>\n\nAdminova Asal ✅\nBirinchi Barno ✅\nIkkinchi Intizor ❌\nUchinchi Umida 🎁")
     bot.press(ADMIN, f"adm:pp:{event}:103")
-    assert "✅ Tasdiqlash" in labels(bot.telegram.edits[-1])
+    assert labels(bot.telegram.edits[-1]) == ["✅ Tasdiqlash", "✏️ Boshqa summa", "🔙 Bekor qilish"]
+    assert "💳 To‘lovni tasdiqlaysizmi?\n\nSumma: 101 000 so‘m." in bot.telegram.edits[-1]["text"]
     assert "Ikkinchi Intizor ✅" in bot.press(ADMIN, f"adm:ps:paid:{event}:103")
     assert bot.repo.audit[-1]["amount"] == 101_000
     assert "30-dekabr ✅" in bot.press(30, "menu:payments") and "30-dekabr ✅" in bot.press(30, "menu:history")
@@ -242,8 +264,8 @@ def test_own_birthday_cannot_be_marked(bot):
 def test_monitoring_and_debtors(bot):
     event = bot.event_id(4)
     text = bot.press(ADMIN, f"adm:pe:mon:{event}")
-    assert "✅ To‘laganlar: 3\n❌ To‘lamaganlar: 2\n💰 Jami yig‘ilgan: 300 000 so‘m\n⏳ Qolgan summa: 202 000 so‘m" in text
-    assert bot.press(ADMIN, f"adm:pe:unp:{event}") == "🎂 <b>Uchinchi Umida — 30-dekabr</b>\n\nIkkinchi Intizor ❌\nBeshinchi Bahor ❌"
+    assert "👥 Ishtirokchilar: 5 nafar\n\n✅ To‘laganlar: 3 nafar\n\n❌ To‘lamaganlar: 2 nafar\n\n💰 Yig‘ilgan: 300 000 so‘m\n\n⏳ Qolgan: 202 000 so‘m" in text
+    assert bot.press(ADMIN, f"adm:pe:unp:{event}") == "❌ <b>Uchinchi Umida uchun to‘lamaganlar:</b>\n\n1. Ikkinchi Intizor\n2. Beshinchi Bahor\n\nJami: 2 nafar."
     assert "Barcha xodimlar to‘lagan" in bot.press(ADMIN, f"adm:pe:unp:{bot.event_id(2)}")
 
 
@@ -256,11 +278,14 @@ def test_excel_report_layout(bot):
     bot.press(ADMIN, "admin:excel")
     _, name, content = bot.telegram.documents[0]
     sheet = load_workbook(io.BytesIO(content)).active
-    assert name == "riax-birthday-2026-2027-2026-12-18.xlsx"
-    assert [sheet.cell(1, column).value for column in range(5, 11)] == ["Sentyabr", "Dekabr", None, "Yanvar", "May", None]
-    assert sheet.cell(2, 7).value == "Uchinchi Umida 30.12"
+    assert name == "RIAX_Birthday_2026-2027.xlsx"
+    assert [cell.value for cell in sheet[1]] == [
+        "№", "Professor-o‘qituvchining F.I.Sh.", "Tug‘ilgan kuni va oyi", "Tug‘ilgan yili", "Sentyabr", "Oktyabr", "Noyabr",
+        "Dekabr", None, "Yanvar", "Fevral", "Mart", "Aprel", "May", None, "Iyun", "Iyul", "Avgust",
+    ]
+    assert sheet.cell(2, 9).value == "Uchinchi Umida 30.12"
     assert [sheet.cell(row, 2).value for row in range(3, 10)] == [name for name, _ in PEOPLE] + ["JAMI"]
-    assert [sheet.cell(row, 7).value for row in range(3, 10)] == [100_000, 100_000, None, "🎁", 100_000, None, "=SUM(G3:G8)"]
+    assert [sheet.cell(row, 9).value for row in range(3, 10)] == [100_000, 100_000, None, "🎁", 100_000, None, "=SUM(I3:I8)"]
 
 
 def test_old_pending_receipt_can_still_be_approved(bot):
@@ -280,6 +305,7 @@ def test_amount_change_keeps_existing_payments_and_past_events(bot):
     required = {row["employee_id"]: row["required_amount"] for row in bot.repo.events}
     assert required[102] == 101_000 and required[104] == required[105] == 120_000
     assert {row["amount"] for row in bot.repo.event_payments} == {0, 100_000}
+    assert bot.repo.audit == [{"admin_id": ADMIN, "action": "payment_amount_setting", "old": 101_000, "new": 120_000}]
     assert "30-dekabr ✅" in bot.press(ADMIN, "menu:payments")
 
 
@@ -363,6 +389,21 @@ def test_blocked_user_does_not_stop_the_others(bot):
     assert "28-may" in sent[ADMIN] and "6-may" not in sent[ADMIN]
 
 
+def test_failed_delivery_is_retried_once_without_duplicates(bot):
+    original, attempts = bot.telegram.send_message, []
+
+    def flaky(chat_id, *args, **kwargs):
+        attempts.append(chat_id)
+        if attempts == [chat_id]:
+            raise TelegramError("Telegram sendMessage: internal error", error_code=500)
+        return original(chat_id, *args, **kwargs)
+
+    bot.telegram.send_message = flaky
+    result, sent = run(bot, 2027, 5, 15)
+    assert result["failed"] == 0 and result["sent"] == 3
+    assert sorted(row["chat_id"] for row in bot.telegram.messages) == [30, 40, ADMIN]
+
+
 def test_manual_reminder_needs_confirmation(bot):
     bot.press(ADMIN, "admin:remind")
     assert labels(bot.last)[:2] == ["🎄 Dekabr", "❄️ Yanvar"]
@@ -374,7 +415,7 @@ def test_manual_reminder_needs_confirmation(bot):
 
 def test_cron_schedule_is_0900_tashkent():
     crons = json.loads((pathlib.Path(__file__).parent.parent / "vercel.json").read_text(encoding="utf-8"))["crons"]
-    assert crons == [{"path": "/api/reminder", "schedule": "0 4 15,28 * *"}]
+    assert [(row["path"], row["schedule"]) for row in crons] == [("/api/reminder", "0 4 15 * *"), ("/api/reminder", "0 4 28 * *")]
     assert datetime.fromisoformat("2026-12-15T04:00:00+00:00").astimezone(Settings("", "", "", 1, "", "").timezone).hour == 9
 
 
@@ -398,8 +439,8 @@ def test_webhook_and_cron_require_secrets(bot):
     assert 7 not in bot.repo.updates
     assert client.get("/api/reminder").status_code == 401
     assert client.get("/api/reminder", headers={"Authorization": "Bearer cron"}).status_code == 200
-    commands = [row["command"] for row in bot.telegram.commands[0]["commands"]]
-    assert "profile" not in commands and "admin" not in commands
+    assert len(bot.telegram.commands) == 4  # default and administrator scope, two languages
+    assert all(row["commands"] == [{"command": "start", "description": "Asosiy menyu"}] for row in bot.telegram.commands)
 
 
 def test_database_failure_shows_notice(bot):

@@ -253,17 +253,22 @@ class AdminController:
         back = admin_back(f"adm:pm:{mode}:{str(event['accounting_period'])[:4]}:{event['date'].month}")
         rows: list[list[tuple[str, str]]] = []
         if mode == "unp":
-            names = [name_status(person, status) for person, status, _ in summary["rows"] if status == "unpaid"]
-            text = f"{title}\n\n" + ("\n".join(names) if names else "🌸 Barcha xodimlar to‘lagan.")
+            names = [html.escape(short_name(person)) for person, status, _ in summary["rows"] if status == "unpaid"]
+            if names:
+                listing = "\n".join(f"{index}. {name}" for index, name in enumerate(names, 1))
+                text = f"❌ <b>{html.escape(short_name(event['owner']))} uchun to‘lamaganlar:</b>\n\n{listing}\n\nJami: {len(names)} nafar."
+            else:
+                text = f"{title}\n\n🌸 Barcha xodimlar to‘lagan."
         else:
             listing = "\n".join(name_status(person, status) for person, status, _ in summary["rows"])
             if mode == "mon":
                 text = (
                     f"{title}\n\n"
-                    f"✅ To‘laganlar: {summary['paid']}\n"
-                    f"❌ To‘lamaganlar: {summary['unpaid']}\n"
-                    f"💰 Jami yig‘ilgan: {money(summary['collected'])} so‘m\n"
-                    f"⏳ Qolgan summa: {money(summary['remaining'])} so‘m\n\n{listing}"
+                    f"👥 Ishtirokchilar: {summary['paid'] + summary['unpaid']} nafar\n\n"
+                    f"✅ To‘laganlar: {summary['paid']} nafar\n\n"
+                    f"❌ To‘lamaganlar: {summary['unpaid']} nafar\n\n"
+                    f"💰 Yig‘ilgan: {money(summary['collected'])} so‘m\n\n"
+                    f"⏳ Qolgan: {money(summary['remaining'])} so‘m\n\n{listing}"
                 )
             else:
                 text = f"{title}\n\n{listing}\n\n👇 Xodimni tanlang:"
@@ -279,13 +284,14 @@ class AdminController:
         pair = f"{event['id']}:{payer['id']}"
         text = f"🎂 <b>{birthday_line(event['owner'])}</b>\n\n{name_status(payer, str(status))}\n\n"
         if status == "unpaid":
-            text += f"💰 {money(event['required_amount'])} so‘m to‘lov tasdiqlansinmi?"
+            text += f"💳 To‘lovni tasdiqlaysizmi?\n\nSumma: {money(event['required_amount'])} so‘m."
             rows = [[("✅ Tasdiqlash", f"adm:ps:paid:{pair}")], [("✏️ Boshqa summa", f"adm:pa:{pair}")]]
         else:
             row = ledger.payment(event, payer) or {}
             text += f"💰 {money(row.get('amount'))} so‘m"
             rows = [[("✏️ Summani o‘zgartirish", f"adm:pa:{pair}")], [("❌ To‘lovni bekor qilish", f"adm:ps:unpaid:{pair}")]]
-        self.show(chat_id, text, inline([*rows, *admin_back(f"adm:pe:mark:{event['id']}")]), message_id)
+        back = "🔙 Bekor qilish" if status == "unpaid" else "🔙 Orqaga"
+        self.show(chat_id, text, inline([*rows, [(back, f"adm:pe:mark:{event['id']}")]]), message_id)
 
     def payment_flow(self, chat_id: int, telegram_id: int, parts: list[str], message_id: int | None) -> None:
         action = parts[1]
@@ -396,8 +402,7 @@ class AdminController:
     # Excel, reminders, settings
     # ------------------------------------------------------------------
     def export_excel(self, chat_id: int) -> None:
-        today = self.s.today()
-        start = period_start_year(today)
+        start = period_start_year(self.s.today())
         try:
             from .reports import build_payment_report
 
@@ -409,7 +414,7 @@ class AdminController:
             self.send(chat_id, "⚠️ Excel hisobotni tayyorlashda xatolik yuz berdi.", inline(admin_back()))
             return
         self.telegram.send_document(
-            chat_id, content, f"riax-birthday-{period_key(start)}-{today:%Y-%m-%d}.xlsx", "📥 RIAX Birthday — to‘lovlar hisoboti"
+            chat_id, content, f"RIAX_Birthday_{period_key(start)}.xlsx", "📥 RIAX Birthday — to‘lovlar hisoboti"
         )
 
     def _reminder_month(self, offset: int) -> tuple[int, int]:
@@ -591,6 +596,7 @@ class AdminController:
                 return
             if name == "admin_amount":
                 amount = self._amount(text)
+                self.repo.add_audit(telegram_id, "payment_amount_setting", self.repo.get_setting("default_amount"), amount)
                 self.repo.set_setting("default_amount", amount)
                 self.repo.set_required_amount(amount, self.s.today().replace(day=1).isoformat())
                 reply = f"✅ To‘lov summasi: {money(amount)} so‘m."
@@ -598,6 +604,7 @@ class AdminController:
                 number = re.sub(r"[\s-]", "", text)
                 if not re.fullmatch(r"[0-9]{16}", number):
                     raise ValueError
+                self.repo.add_audit(telegram_id, "payment_card_setting", self.s.reminders.card_number(), number)
                 self.repo.set_setting("payment_card", {"number": number})
                 reply = "✅ Karta raqami saqlandi."
             elif name in ("admin_add", "admin_edit"):

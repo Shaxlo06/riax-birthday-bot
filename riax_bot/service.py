@@ -10,7 +10,7 @@ from .billing import normalize_name
 from .database import DatabaseError
 from .dates import MONTHS, PERIOD_MONTHS, parse_date, period_start_year, valid_birthday_input
 from .formatting import NO_BIRTHDAYS, month_birthdays, month_icon, numbered
-from .keyboards import home_row, inline, main_menu, registration_choice
+from .keyboards import MENU_ACTIONS, inline, main_menu, registration_choice
 from .ledger import Ledger
 from .reminders import ReminderEngine
 from .telegram import TelegramError
@@ -20,15 +20,8 @@ logger = logging.getLogger(__name__)
 
 MESSAGE_LIMIT = 4000  # Telegram allows 4096 characters per message.
 
-USER_COMMANDS = [
-    {"command": "start", "description": "🌸 Asosiy menyu"},
-    {"command": "birthdays", "description": "🎂 Shu oydagi tug‘ilgan kunlar"},
-    {"command": "calendar", "description": "🗓 Barcha tug‘ilgan kunlar"},
-    {"command": "status", "description": "💳 Mening to‘lovlarim"},
-    {"command": "history", "description": "📊 To‘lovlar tarixi"},
-]
-ADMIN_COMMAND = {"command": "admin", "description": "⚙️ Admin panel"}
-COMMANDS_VERSION = "v4"
+COMMANDS = [{"command": "start", "description": "Asosiy menyu"}]
+COMMANDS_VERSION = "v5"
 
 ADMIN_PREFIXES = ("admin:", "adm:", "member:", "payment:", "collection:", "settings:")
 
@@ -90,23 +83,26 @@ class BotService:
     def sync_commands(self) -> None:
         if self.repo.get_setting("telegram_commands_state") == COMMANDS_VERSION:
             return
-        for language in (None, "uz"):
-            self.telegram.set_commands(USER_COMMANDS, language_code=language)
-            try:
-                self.telegram.set_commands(
-                    [*USER_COMMANDS, ADMIN_COMMAND],
-                    scope={"type": "chat", "chat_id": self.settings.admin_id},
-                    language_code=language,
-                )
-            except TelegramError:
-                logger.warning("Administrator command scope could not be set yet")
+        # Older versions also set a separate list for the administrator's chat.
+        for scope in (None, {"type": "chat", "chat_id": self.settings.admin_id}):
+            for language in (None, "uz"):
+                try:
+                    self.telegram.set_commands(COMMANDS, scope=scope, language_code=language)
+                except TelegramError:
+                    if scope is None:
+                        raise
+                    logger.warning("Administrator command scope could not be set yet")
         self.repo.set_setting("telegram_commands_state", COMMANDS_VERSION)
 
     # ------------------------------------------------------------------
     # /start and registration
     # ------------------------------------------------------------------
+    def menu(self, chat_id: int) -> dict[str, Any]:
+        """Main keyboard. Only private chats are served, so chat_id is the user's id."""
+        return main_menu(self.is_admin(chat_id))
+
     def welcome(self, chat_id: int, telegram_id: int) -> None:
-        self.send(chat_id, "🌸 Assalomu alaykum!\n\n👇 Kerakli bo‘limni tanlang:", main_menu(self.is_admin(telegram_id)))
+        self.send(chat_id, "🌸 Assalomu alaykum!\n\n👇 Kerakli bo‘limni tanlang:", self.menu(chat_id))
 
     def start(self, chat_id: int, telegram_id: int) -> None:
         member = self.repo.get_member_by_telegram(telegram_id)
@@ -122,9 +118,7 @@ class BotService:
             return
         self.send(
             chat_id,
-            "🎂 <b>RIAX Birthday</b> 🌹💐\n\n"
-            "🌸 Assalomu alaykum!\n\nBotimizga xush kelibsiz!\n\n"
-            "🎁 Siz tug‘ilgan kun uchun pul yig‘ishda ishtirok etasizmi?",
+            "🌸 Assalomu alaykum!\n\nSiz tug‘ilgan kun uchun pul yig‘ishda ishtirok etasizmi?",
             registration_choice(),
         )
 
@@ -140,8 +134,7 @@ class BotService:
             self.repo.clear_state(telegram_id)
             self.send(
                 chat_id,
-                "🌷 Ushbu bot Raqamli iqtisodiyot va axborot xavfsizligi kafedrasining ayol xodimlari "
-                "tug‘ilgan kunlari uchun pul yig‘ishga mo‘ljallangan.\n\n💐 E’tiboringiz uchun tashakkur!",
+                "🌸 Bu kafedradagi ayol xodimlarning tug‘ilgan kunlari uchun pul yig‘ishni boshqaruvchi bot.",
             )
         elif action in ("yes", "edit"):
             self.repo.set_state(telegram_id, "registration_name")
@@ -214,18 +207,18 @@ class BotService:
     def birthdays(self, chat_id: int) -> None:
         month = self.today().month
         employees = self.ledger().month_employees(month)
-        self.send(chat_id, month_birthdays(month, employees) if employees else NO_BIRTHDAYS, inline(home_row()))
+        self.send(chat_id, month_birthdays(month, employees) if employees else NO_BIRTHDAYS, self.menu(chat_id))
 
     def calendar(self, chat_id: int) -> None:
         ledger = self.ledger()
-        blocks = []
+        blocks = ["🎂 <b>TUG‘ILGAN KUNLAR TAQVIMI</b>"]
         for month in PERIOD_MONTHS:
             employees = ledger.month_employees(month)
             blocks.append(f"{month_icon(month)} <b>{MONTHS[month - 1].upper()} — {len(employees)} ta</b>")
             if employees:
                 blocks.append(numbered([(row, None) for row in employees]))
         blocks.append(f"👥 Jami: {len(ledger.employees())} nafar ishtirokchi.")
-        self.send(chat_id, "\n\n".join(blocks), inline(home_row()))
+        self.send(chat_id, "\n\n".join(blocks), self.menu(chat_id))
 
     # ------------------------------------------------------------------
     # personal payments
@@ -245,14 +238,14 @@ class BotService:
             text = f"💳 <b>{MONTHS[today.month - 1].upper()}</b>\n\n{self._personal_list(pairs)}"
         else:
             text = NO_BIRTHDAYS
-        self.send(chat_id, text, inline(home_row()))
+        self.send(chat_id, text, self.menu(chat_id))
 
     def history(self, chat_id: int, member: dict[str, Any] | None) -> None:
         """September up to the current month; later prepayments stay hidden."""
         ledger = self.ledger()
         employee = ledger.employee_of(member)
         if not employee:
-            self.send(chat_id, NOT_LINKED, inline(home_row()))
+            self.send(chat_id, NOT_LINKED, self.menu(chat_id))
             return
         today = self.today()
         start = period_start_year(today)
@@ -266,7 +259,7 @@ class BotService:
                 break
         if len(blocks) == 1:
             blocks.append(NO_BIRTHDAYS)
-        self.send(chat_id, "\n\n".join(blocks), inline(home_row()))
+        self.send(chat_id, "\n\n".join(blocks), self.menu(chat_id))
 
     # ------------------------------------------------------------------
     # update dispatch
@@ -296,7 +289,11 @@ class BotService:
         member = self.repo.get_member_by_telegram(telegram_id)
         if not self.has_access(telegram_id, member):
             self.access_denied(chat_id, member)
-        elif data == "menu:birthdays":
+        else:
+            self.open_section(chat_id, telegram_id, member, data)
+
+    def open_section(self, chat_id: int, telegram_id: int, member: dict[str, Any] | None, data: str) -> None:
+        if data == "menu:birthdays":
             self.birthdays(chat_id)
         # The extra names belong to buttons of messages sent by older versions.
         elif data.startswith(("menu:calendar", "calendar:")):
@@ -320,9 +317,10 @@ class BotService:
                 logger.warning("Could not clear conversation state for /start")
             self.start(chat_id, telegram_id)
             return
+        section = MENU_ACTIONS.get(text, "")
         state: dict[str, Any] = {}
-        if command:
-            self.repo.clear_state(telegram_id)  # Any command cancels an unfinished dialogue.
+        if command or section:
+            self.repo.clear_state(telegram_id)  # A command or menu button cancels an unfinished dialogue.
         else:
             state = self.repo.get_state(telegram_id) or {}
         name = str(state.get("state", ""))
@@ -339,22 +337,14 @@ class BotService:
             if name.startswith("admin_"):
                 self.admin.handle_state(chat_id, telegram_id, state, text)
                 return
-            if command == "/admin":
+            if command == "/admin" or section == "admin:panel":
                 self.admin.panel(chat_id)
                 return
         member = self.repo.get_member_by_telegram(telegram_id)
         if not self.has_access(telegram_id, member):
             self.access_denied(chat_id, member)
-        elif command == "/birthdays":
-            self.birthdays(chat_id)
-        elif command == "/calendar":
-            self.calendar(chat_id)
-        elif command in ("/status", "/payment"):
-            self.payments(chat_id, member)
-        elif command == "/history":
-            self.history(chat_id, member)
         else:
-            self.welcome(chat_id, telegram_id)
+            self.open_section(chat_id, telegram_id, member, section)
 
     def process_update(self, update: dict[str, Any]) -> None:
         if not isinstance(update, dict):
