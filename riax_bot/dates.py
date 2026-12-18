@@ -62,25 +62,55 @@ def upcoming_members(
     return sorted(result, key=lambda item: (item[2], item[0].get("full_name", "")))
 
 
-def valid_birthday_input(text: str) -> date | None:
+def valid_birthday_input(text: str, today: date | None = None) -> date | None:
+    """Parse DD.MM.YYYY; reject future dates and implausible years."""
     cleaned = text.strip()
+    limit = today or date.today()
     for fmt in ("%d.%m.%Y", "%Y-%m-%d"):
         try:
             parsed = datetime.strptime(cleaned, fmt).date()
-            if parsed > date.today():
-                return None
-            return parsed
         except ValueError:
-            pass
+            continue
+        if parsed > limit or parsed.year < 1900:
+            return None
+        return parsed
     return None
+
+
+def next_occurrence(day: int, month: int, today: date) -> date:
+    """Next calendar occurrence of day/month (29 Feb falls back to 28 Feb)."""
+    for year in (today.year, today.year + 1):
+        try:
+            candidate = date(year, month, day)
+        except ValueError:
+            candidate = date(year, 2, 28)
+        if candidate >= today:
+            return candidate
+    return date(today.year + 1, month, min(day, 28))
+
+
+def day_month(day: int, month: int) -> str:
+    return f"{int(day)}-{MONTHS[int(month) - 1].lower()}"
 
 
 def month_days(month: int, year: int) -> int:
     return calendar.monthrange(year, month)[1]
 
 
+MONTH_ICONS = ["❄️", "❄️", "🌷", "🌷", "🌷", "☀️", "☀️", "☀️", "🍂", "🍂", "🍂", "🎄"]
+
+
 def money(value: Any) -> str:
     try:
-        return f"{float(value):,.0f}".replace(",", " ")
+        return f"{int(value):,d}".replace(",", " ")
     except (TypeError, ValueError):
-        return "—"
+        try:
+            return f"{float(value):,.0f}".replace(",", " ")
+        except (TypeError, ValueError):
+            return "—"
+
+
+def shift_month(year: int, month: int, offset: int) -> tuple[int, int]:
+    absolute = year * 12 + month - 1 + offset
+    new_year, index = divmod(absolute, 12)
+    return new_year, index + 1

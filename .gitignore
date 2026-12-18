@@ -6,3 +6,6 @@ __pycache__/
 venv/
 .vercel/
 .DS_Store
+
+# Private RIAX source workbooks must never be committed.
+Tugilgan_Kun_*.xlsx

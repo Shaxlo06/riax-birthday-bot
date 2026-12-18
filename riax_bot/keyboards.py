@@ -13,44 +13,39 @@ def inline(rows: list[list[tuple[str, str]]]) -> dict[str, Any]:
 
 def main_menu(is_admin: bool = False) -> dict[str, Any]:
     rows = [
-        [("🎂 Tug‘ilgan kunlar", "menu:birthdays"), ("💳 To‘lovlar", "menu:payment")],
-        [("📊 Mening to‘lov holatim", "menu:status:0")],
-        [("📋 To‘lovlar tarixi", "menu:history"), ("📅 Tug‘ilgan kunlar ro‘yxati", "menu:calendar")],
-        [("👤 Mening ma’lumotlarim", "menu:profile")],
+        [("🎂 Shu oydagi tug‘ilgan kunlar", "menu:birthdays")],
+        [("📅 Barcha tug‘ilgan kunlar", "menu:calendar")],
+        [("💳 Mening to‘lovlarim", "menu:status:0"), ("📊 To‘lovlar tarixi", "menu:history")],
+        [("💰 Karta raqami", "menu:card"), ("👤 Mening profilim", "menu:profile")],
     ]
     if is_admin:
-        rows.append([("⚙️ Administrator paneli", "admin:panel")])
+        rows.append([("⚙️ Admin panel", "admin:panel")])
     return inline(rows)
 
 
 def admin_menu() -> dict[str, Any]:
     return inline(
         [
-            [("👥 Xodimlarni boshqarish", "admin:members")],
-            [("📝 Ro‘yxatdan o‘tish so‘rovlari", "admin:requests")],
-            [("🎂 Tug‘ilgan kunlarni boshqarish", "admin:birthdays")],
-            [("📥 Yillik jadvalni yuklash", "admin:import")],
-            [("📅 Yig‘im sanalarini belgilash", "admin:schedule")],
-            [("💰 To‘lov miqdorini belgilash", "admin:amount")],
-            [("💳 Karta ma’lumotlari", "admin:card")],
-            [("➕ Yangi yig‘im yaratish", "admin:new_collection")],
-            [("✅ To‘lovlarni tasdiqlash", "admin:payments")],
-            [("📊 To‘lovlar monitoringi", "admin:dashboard")],
-            [("📢 Eslatma yuborish", "admin:reminders")],
-            [("💌 Eslatma matnini tahrirlash", "admin:reminder_text")],
-            [("👁 Xabarni oldindan ko‘rish", "admin:preview")],
-            [("🧪 Sinov rejimi", "admin:test_mode")],
-            [("🎁 Tabriklash sozlamalari", "admin:greetings")],
-            [("📥 Excel hisobotni yuklash", "admin:excel")],
+            [("👥 Xodimlar", "admin:cat:members")],
+            [("📅 Tug‘ilgan kunlar va jadval", "admin:cat:calendar")],
+            [("💳 To‘lovlarni boshqarish", "admin:cat:payments")],
+            [("📊 Monitoring va hisobotlar", "admin:cat:reports")],
+            [("🔔 Avtomatik eslatmalar", "admin:cat:reminders")],
             [("⚙️ Bot sozlamalari", "admin:settings")],
+            [("🚀 Botni faollashtirish", "admin:activate")],
+            [("🩺 Tizim tekshiruvi", "admin:diag")],
             [("🏠 Asosiy menyu", "menu:home")],
         ]
     )
 
 
 def registration_choice() -> dict[str, Any]:
-    return inline([[('✅ Ha', 'register:yes'), ('❌ Yo‘q', 'register:no')]])
+    return inline([[("✅ Ha", "register:yes"), ("❌ Yo‘q", "register:no")]])
 
 
 def navigation(back: str = "menu:home") -> list[list[tuple[str, str]]]:
-    return [[("⬅️ Orqaga", back), ("🏠 Asosiy menyu", "menu:home")]]
+    return [[("🔙 Orqaga", back), ("🏠 Asosiy menyu", "menu:home")]]
+
+
+def admin_back(back: str = "admin:panel") -> list[list[tuple[str, str]]]:
+    return [[("🔙 Orqaga", back), ("⚙️ Admin panel", "admin:panel")]]

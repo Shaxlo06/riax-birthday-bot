@@ -61,24 +61,11 @@ def create_app(
             current_telegram = request.app.state.telegram or TelegramClient(
                 current_settings.bot_token
             )
-            if hasattr(current_telegram, "set_commands"):
-                try:
-                    if current_repository.get_setting("telegram_commands_version", 0) != 2:
-                        current_telegram.set_commands(
-                            [
-                                {"command": "start", "description": "🌸 Botni ishga tushirish"},
-                                {"command": "birthdays", "description": "🎂 Tug‘ilgan kunlar"},
-                                {"command": "payment", "description": "💳 To‘lovlar"},
-                                {"command": "status", "description": "📊 Mening to‘lov holatim"},
-                                {"command": "history", "description": "📋 To‘lovlar tarixi"},
-                                {"command": "calendar", "description": "📅 Tug‘ilgan kunlar ro‘yxati"},
-                                {"command": "profile", "description": "👤 Mening ma’lumotlarim"},
-                            ]
-                        )
-                        current_repository.set_setting("telegram_commands_version", 2)
-                except (DatabaseError, TelegramError):
-                    logger.warning("Telegram command menyusini avtomatik yangilab bo‘lmadi")
             service = BotService(current_settings, current_repository, current_telegram)
+            try:
+                service.sync_commands()
+            except (AttributeError, DatabaseError, TelegramError):
+                logger.warning("Telegram command menyusini avtomatik yangilab bo‘lmadi")
             request.app.state.repository = current_repository
             request.app.state.telegram = current_telegram
             request.app.state.service = service

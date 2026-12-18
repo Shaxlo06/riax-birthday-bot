@@ -8,10 +8,12 @@ from openpyxl import Workbook, load_workbook
 
 from app import create_app
 from riax_bot.config import Settings
-from riax_bot.billing import collection_amount, period_for_day, scheduled_entries
+from riax_bot.billing import collection_amount, normalize_name, period_for_day, scheduled_entries
 from riax_bot.database import DatabaseError, SupabaseRepository
 from riax_bot.dates import next_birthday, upcoming_members
 from riax_bot.excel_io import parse_schedule_xlsx
+from riax_bot.excel_import import build_private_import_sql, read_private_workbook
+from riax_bot.ledger import Ledger
 from riax_bot.service import BotService
 from riax_bot.telegram import TelegramClient, TelegramError
 from tests.fakes import FakeRepository, FakeTelegram
@@ -125,8 +127,8 @@ def test_all_commands_produce_real_responses():
     assert "RIAX Birthday" in all_text
     assert "OYIDAGI TUG‘ILGAN KUNLAR" in all_text
     assert "Dekabr" in all_text
-    assert "To‘lovlar tarixi" in all_text
-    assert "MENING TO‘LOV HOLATIM" in all_text
+    assert "TO‘LOVLAR TARIXI" in all_text
+    assert "MENING TO‘LOVLARIM" in all_text
     assert "MENING MA’LUMOTLARIM" in all_text
 
 
@@ -168,14 +170,14 @@ def test_excel_schedule_import_parser_accepts_missing_year_without_inventing_it(
     assert rows[0]["birth_year"] is None
 
 
-def test_automatic_collections_only_on_5_and_15_and_skip_empty_period():
+def test_automatic_collections_only_on_15_and_28_and_skip_empty_period():
     settings, repo, _, service = make_runtime()
     approved_member(repo, 10, "1990-01-08")
     repo.settings.update({"automation_enabled": True, "default_amount": 101_000})
-    first = service.reminders.ensure_period_collection(date(2027, 1, 5))
+    first = service.reminders.ensure_period_collection(date(2027, 1, 15))
     assert first and first["amount"] == 101_000 and first["collection_period"] == 1
-    assert service.reminders.ensure_period_collection(date(2027, 1, 6)) is None
-    assert service.reminders.ensure_period_collection(date(2027, 1, 15)) is None
+    assert service.reminders.ensure_period_collection(date(2027, 1, 16)) is None
+    assert service.reminders.ensure_period_collection(date(2027, 1, 28)) is None
 
 
 def test_receipt_submission_and_approval_rejection():
@@ -190,8 +192,9 @@ def test_receipt_submission_and_approval_rejection():
     payment_id = repo.payments[0]["id"]
     service.process_update(callback(4, 999, f"payment:approve:{payment_id}"))
     assert repo.payments[0]["status"] == "approved"
-    service.process_update(callback(5, 10, f"pay:receipt:{collection['id']}"))
-    service.process_update(callback(6, 10, f"pay:confirm:{collection['id']}:all"))
+    second_collection = repo.create_collection({"title": "Iyun", "birthday_member_id": 51, "birthday_member_ids": [51], "amount": 100, "deadline": "2026-06-10", "reminder_date": "2026-06-01", "status": "active", "exclude_celebrants": True})
+    service.process_update(callback(5, 10, f"pay:receipt:{second_collection['id']}"))
+    service.process_update(callback(6, 10, f"pay:confirm:{second_collection['id']}:all"))
     service.process_update(message(7, 10, document={"file_id": "pdf", "mime_type": "application/pdf"}))
     rejected_id = repo.payments[-1]["id"]
     service.process_update(callback(8, 999, f"payment:reject:{rejected_id}"))
@@ -247,6 +250,8 @@ def test_history_is_private_and_filtered_to_member():
         {"id": 2, "member_id": other["id"], "collection_id": collection["id"], "amount": 999, "status": "approved", "paid_at": datetime.now().isoformat()},
     ])
     service.process_update(message(1, 10, "/history"))
+    service.process_update(callback(2, 10, f"history:year:{datetime.now().year}"))
+    service.process_update(callback(3, 10, f"history:month:{datetime.now().year}:{datetime.now().month}"))
     assert "100 so‘m" in telegram.messages[-1]["text"]
     assert "999 so‘m" not in telegram.messages[-1]["text"]
 
@@ -265,9 +270,12 @@ def test_scheduled_reminder_is_deduplicated_and_skips_paid_member():
     settings, repo, telegram, service = make_runtime()
     first = approved_member(repo, 10)
     second = approved_member(repo, 11)
-    collection = repo.create_collection({"title": "Yig‘im", "birthday_member_id": 99, "birthday_member_ids": [99], "amount": 100, "deadline": "2026-12-20", "reminder_date": "2026-12-16", "status": "active", "exclude_celebrants": True, "notification_scope": "private"})
-    repo.payments.append({"id": 1, "member_id": first["id"], "collection_id": collection["id"], "amount": 100, "status": "approved", "paid_at": "2026-12-15"})
-    now = datetime(2026, 12, 16, 9, 0, tzinfo=settings.timezone)
+    birthday = {"id": repo._id("birthday"), "full_name": "Dekabr Xodim", "birth_day": 5, "birth_month": 12, "linked_member_id": None, "is_active": True}
+    repo.birthdays.append(birthday)
+    collection = repo.create_collection({"title": "Yig‘im", "birthday_entry_ids": [birthday["id"]], "birthday_count": 1, "unit_amount": 101_000, "amount": 101_000, "collection_year": 2026, "collection_month": 12, "collection_period": 1, "deadline": "2026-12-15", "reminder_date": "2026-12-15", "status": "active", "exclude_celebrants": True, "notification_scope": "private", "automated": True, "test_mode": False})
+    repo.payments.append({"id": 1, "member_id": first["id"], "collection_id": collection["id"], "amount": 101_000, "status": "approved", "paid_at": "2026-12-14"})
+    repo.payment_birthdays.append({"payment_id": 1, "birthday_id": birthday["id"], "amount": 101_000})
+    now = datetime(2026, 12, 15, 9, 0, tzinfo=settings.timezone)
     result1 = service.reminders.run(now)
     result2 = service.reminders.run(now)
     assert result1["sent"] == 1
@@ -295,6 +303,7 @@ def test_excel_export():
     _, repo, telegram, service = make_runtime()
     approved_member(repo)
     service.process_update(callback(1, 999, "admin:excel"))
+    service.process_update(callback(2, 999, "adm:xls:all"))
     assert telegram.documents and telegram.documents[0][1].endswith(".xlsx")
 
 
@@ -360,7 +369,8 @@ def test_start_survives_conversation_state_cleanup_failure_for_approved_member()
     repo.clear_state = unavailable_clear_state
     BotService(settings, repo, telegram).process_update(message(10, 10, "/start"))
     assert "Assalomu alaykum, aziz hamkasb" in telegram.messages[-1]["text"]
-    assert "Tug‘ilgan kunlar ro‘yxati" in telegram.messages[-1]["text"]
+    labels = [button["text"] for row in telegram.messages[-1]["reply_markup"]["inline_keyboard"] for button in row]
+    assert "📅 Barcha tug‘ilgan kunlar" in labels
 
 
 def test_telegram_send_message_payload_and_sanitized_network_error():
@@ -441,5 +451,81 @@ def test_birthday_greeting_is_deduplicated():
     repo.settings["birthday_greetings_enabled"] = True
     repo.settings["birthday_private_enabled"] = True
     today = datetime(2026, 12, 16, 9, 0, tzinfo=settings.timezone)
-    assert service.reminders.run(today)["greetings"] == 1
-    assert service.reminders.run(today)["greetings"] == 0
+    assert service.reminders.send_birthday_greetings(today.date()) == 1
+    assert service.reminders.send_birthday_greetings(today.date()) == 0
+
+
+def test_private_excel_import_reads_exact_25_rows_and_ignores_total_row(tmp_path):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "2026-2027"
+    sheet.cell(1, 2, "Professor o‘qituvchining F.I.Sh.")
+    sheet.cell(1, 3, "oyi")
+    sheet.cell(1, 4, "yili")
+    people = [(f"Familiya{index:02d} Ism{index:02d}", (index % 28) + 1, (index % 12) + 1) for index in range(1, 26)]
+    for column, (_, day, month) in enumerate(people, start=5):
+        event_index = column - 4
+        sheet.cell(2, column, f"Ism{event_index:02d} opa {day:02d}.{month:02d}")
+    for index, (name, day, month) in enumerate(people, start=3):
+        sheet.cell(index, 2, name)
+        sheet.cell(index, 3, f"{day:02d}.{month:02d}.")
+        sheet.cell(index, 4, 1980 + (index % 20))
+        sheet.cell(index, 5, 100)
+        if index == 3:
+            sheet.cell(index, 6, "*")
+    sheet.cell(28, 5, 2400)  # aggregate row: must never become a payment
+    path = tmp_path / "private.xlsx"
+    workbook.save(path)
+    rows = read_private_workbook(path)
+    assert len(rows) == 25
+    assert sum(value == "paid" for row in rows for value in row.payments) == 25
+    assert sum(value == "exempt" for row in rows for value in row.payments) == 1
+    sql = build_private_import_sql(path)
+    assert "on conflict (import_key)" in sql
+    assert "where public.payments.status is distinct from 'approved'" in sql
+    assert "employee:" not in sql
+    assert "x.linked_member_id::bigint" in sql
+    assert "243" not in sql  # the aggregate row is never serialized
+
+
+def test_historical_100k_payment_is_fully_paid_under_new_101k_tariff():
+    _, repo, _, service = make_runtime()
+    member = approved_member(repo, birthday="1990-06-01")
+    event = {"id": repo._id("birthday"), "full_name": "Tarixiy Xodim", "birth_day": 5, "birth_month": 12, "linked_member_id": None, "is_active": True}
+    repo.birthdays.append(event)
+    collection = repo.create_collection({
+        "title": "Dekabr", "birthday_entry_ids": [event["id"]], "unit_amount": 101_000,
+        "collection_year": 2026, "collection_month": 12, "collection_period": 1,
+        "reminder_date": "2026-12-15", "status": "closed", "exclude_celebrants": True,
+    })
+    payment = {"id": repo._id("payment"), "member_id": member["id"], "collection_id": collection["id"], "amount": 100_000, "status": "approved", "source": "excel"}
+    repo.payments.append(payment)
+    repo.payment_birthdays.append({"payment_id": payment["id"], "birthday_id": event["id"], "amount": 100_000})
+    view = Ledger(repo, date(2026, 12, 18)).breakdown(member, collection)
+    assert view["expected"] == 100_000
+    assert view["approved"] == 100_000
+    assert view["status"] == "paid"
+
+
+def test_monthly_information_excludes_own_birthday_and_has_copy_text():
+    settings, repo, _, service = make_runtime()
+    member = approved_member(repo, birthday="1990-12-20")
+    other = {"id": repo._id("birthday"), "full_name": "Boshqa Xodim", "birth_day": 30, "birth_month": 12, "linked_member_id": None, "is_active": True}
+    repo.birthdays.append(other)
+    today = date(2026, 12, 1)
+    text = service.reminders.monthly_information_text(member, today)
+    assert "2 nafar" in text
+    assert "101 000 so‘m" in text
+    assert "Sizning ushbu oy uchun jami to‘lovingiz: <b>101 000 so‘m</b>" in text
+    assert "To‘lovlar faqat karta orqali qabul qilinadi" in text
+    copy_button = service.reminders.information_keyboard()["inline_keyboard"][1][0]
+    assert copy_button["copy_text"]["text"] == "5614688706098539"
+
+
+def test_fixed_cron_does_not_send_payment_reminders_on_other_days():
+    settings, repo, telegram, service = make_runtime()
+    approved_member(repo, birthday="1990-12-20")
+    ordinary = datetime(2026, 12, 14, 9, 0, tzinfo=settings.timezone)
+    result = service.reminders.run(ordinary)
+    assert result["sent"] == 0
+    assert telegram.messages == []

@@ -8,7 +8,9 @@ RIAX kafedrasi xodimlari uchun tug‘ilgan kun, to‘lov va eslatmalarni boshqar
 - `riax_bot/` — Telegram, Supabase PostgREST, bot oqimlari va cron logikasi.
 - `supabase/migrations/001_riax_bot_runtime.sql` — serverless runtime uchun asosiy qo‘shimchalar.
 - `supabase/migrations/002_billing_calendar.sql` — yillik jadval, davriy to‘lov, audit va cron deduplikatsiyasi.
-- `vercel.json` — Hobby rejaga mos kuniga bir marta cron (`04:00 UTC = 09:00 Asia/Tashkent`).
+- `supabase/migrations/003_excel_history_and_fixed_schedule.sql` — Excel tarixi, 101 000 so‘mlik tarif va 1/15/28 kunlik jadval.
+- `scripts/import_birthday_excel.py` — shaxsiy Excel faylini repoga ko‘chirmasdan idempotent import qiladi.
+- `vercel.json` — oy boshidagi axborot hamda 15/28-kun eslatmalari (`04:00 UTC = 09:00 Asia/Tashkent`).
 
 Vercel’da Root Directory bo‘sh qolishi kerak. Framework Preset `Other` yoki auto-detection bo‘lishi mumkin. Eski `api/*.py` build/route qoidalari ishlatilmaydi.
 
@@ -28,6 +30,15 @@ Qiymatlarni `.env` yoki Git tarixiga kiritmang.
 ## Supabase
 
 Migratsiyalar tartib bilan bajariladi. Ular mavjud `members`, `collections`, `payments`, `reminders` jadvallarini yoki ularning ma’lumotlarini o‘chirmaydi va RLS’ni o‘chirmaydi. Ommaviy avtomatik eslatmalar administrator sinovidan keyin paneldan yoqiladi.
+
+Shaxsiy Excel avval dry-run bilan tekshiriladi, so‘ng faqat lokal yo‘ldan import qilinadi:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\import_birthday_excel.py "C:\lokal\fayl.xlsx"
+.\.venv\Scripts\python.exe scripts\import_birthday_excel.py "C:\lokal\fayl.xlsx" --apply
+```
+
+Faylning o‘zi Git tarixiga qo‘shilmaydi. Tasdiqlangan import to‘lovlari takroriy ishga tushirishda o‘zgartirilmaydi.
 
 ## Lokal test
 

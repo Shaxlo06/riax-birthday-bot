@@ -1,968 +1,229 @@
 from __future__ import annotations
 
 import html
-import io
 import logging
 import re
 from datetime import date, datetime
 from typing import Any
 
-from .billing import DEFAULT_UNIT_AMOUNT, collection_amount, integer_amount, normalize_name, period_bounds, reminder_day, scheduled_entries
-from .dates import MONTHS, money, parse_date, upcoming_members, valid_birthday_input
+from .billing import integer_amount, normalize_name
 from .database import DatabaseError
-from .excel_io import ScheduleImportError, parse_schedule_xlsx
-from .keyboards import admin_menu, inline, main_menu, navigation, registration_choice
-from .reminders import ReminderEngine
-from .reports import build_admin_report
+from .dates import MONTH_ICONS, MONTHS, day_month, money, next_occurrence, parse_date, shift_month, valid_birthday_input
+from .keyboards import inline, main_menu, navigation, registration_choice
+from .ledger import STATUS_ICONS, STATUS_NAMES, Ledger, status_label
+from .reminders import MODE_ACTIVE, MODE_REGISTRATION, ReminderEngine, format_date
 from .telegram import TelegramError
 
 
 logger = logging.getLogger(__name__)
 
-PAYMENT_STATUSES = {
-    None: "⏳ To‘lov kutilmoqda",
-    "pending": "🕓 Tasdiqlash jarayonida",
-    "approved": "✅ To‘lov tasdiqlandi",
-    "rejected": "❌ To‘lov rad etildi",
-}
+DEFAULT_PLANNED_PARTICIPANTS = 25
+SEPARATOR = "━━━━━━━━━━━━━━"
+PERIOD_NAMES = {1: "Birinchi", 2: "Ikkinchi"}
 
-COMMANDS = {"/start", "/birthdays", "/payment", "/status", "/history", "/calendar", "/profile"}
+REGISTRATION_COMMANDS = [{"command": "start", "description": "🌸 Botni ishga tushirish"}]
+ACTIVE_COMMANDS = [
+    {"command": "start", "description": "🏠 Asosiy menyu"},
+    {"command": "birthdays", "description": "🎂 Tug‘ilgan kunlar"},
+    {"command": "payment", "description": "💳 To‘lovlar"},
+    {"command": "status", "description": "💳 Mening to‘lovlarim"},
+    {"command": "history", "description": "📊 To‘lovlar tarixi"},
+    {"command": "calendar", "description": "📅 Barcha tug‘ilgan kunlar"},
+    {"command": "profile", "description": "👤 Mening profilim"},
+]
+ADMIN_COMMAND = {"command": "admin", "description": "⚙️ Administrator paneli"}
+COMMANDS_VERSION = "v3"
+
+ADMIN_PREFIXES = ("admin:", "adm:", "member:", "payment:", "collection:", "settings:")
+
+REGISTRATION_IN_PROGRESS = (
+    "🌷 Hozirda barcha ishtirokchilarni ro‘yxatdan o‘tkazish jarayoni davom etmoqda.\n\n"
+    "🔔 Botning barcha imkoniyatlari faollashtirilganda sizga xabar yuboramiz.\n\n"
+    "💐 Tashakkur!"
+)
+APPROVED_WAITING = (
+    "🌸 <b>Ma’lumotlaringiz tasdiqlandi!</b>\n\n"
+    "Barcha ishtirokchilar ro‘yxatdan o‘tgach, botning barcha imkoniyatlari faollashtiriladi.\n\n"
+    "💐 Tashakkur!"
+)
+PENDING_WAITING = (
+    "⏳ Ma’lumotlaringiz administrator tasdig‘ini kutmoqda.\n\n"
+    "🔔 Tasdiqlangandan so‘ng sizga xabar yuboramiz.\n\n"
+    "💐 Tashakkur!"
+)
+
+
+def member_approved(member: dict[str, Any] | None) -> bool:
+    return bool(member and member.get("is_active") and member.get("approval_status") in (None, "approved"))
 
 
 class BotService:
     def __init__(self, settings: Any, repository: Any, telegram: Any) -> None:
+        from .admin import AdminController
+
         self.settings = settings
         self.repo = repository
         self.telegram = telegram
         self.reminders = ReminderEngine(repository, telegram, settings.timezone)
+        self.admin = AdminController(self)
 
-    def _is_admin(self, telegram_id: int) -> bool:
+    # ------------------------------------------------------------------
+    # basics
+    # ------------------------------------------------------------------
+    def today(self) -> date:
+        return datetime.now(self.settings.timezone).date()
+
+    def ledger(self) -> Ledger:
+        return Ledger(self.repo, self.today())
+
+    def _payment_breakdown(self, member: dict[str, Any], collection: dict[str, Any]):
+        """Compatibility helper retained for existing integrations/tests."""
+        view = self.ledger().breakdown(member, collection)
+        statuses = {
+            str(row["id"]): ("approved" if status == "paid" else status)
+            for row, status, _ in view["items"]
+        }
+        return statuses, view["approved"], view["pending"], view["rejected"]
+
+    def is_admin(self, telegram_id: int) -> bool:
         return telegram_id == self.settings.admin_id
 
-    def _member(self, telegram_id: int) -> dict[str, Any] | None:
+    _is_admin = is_admin
+
+    def mode(self) -> str:
+        return self.reminders.mode()
+
+    def member_by_telegram(self, telegram_id: int) -> dict[str, Any] | None:
         return self.repo.get_member_by_telegram(telegram_id)
 
-    @staticmethod
-    def _approved(member: dict[str, Any] | None) -> bool:
-        return bool(member and member.get("is_active"))
+    _member = member_by_telegram
 
-    def _send(self, chat_id: int, text: str, keyboard: dict[str, Any] | None = None) -> None:
+    def send(self, chat_id: int, text: str, keyboard: dict[str, Any] | None = None) -> None:
         self.telegram.send_message(chat_id, text, keyboard)
 
-    def _welcome(self, chat_id: int, telegram_id: int, member: dict[str, Any] | None) -> None:
-        text = (
-            "🎂 <b>RIAX Birthday</b> 🌹💐\n\n"
-            "🌸 Assalomu alaykum, aziz hamkasb!\n\n"
-            "Kerakli bo‘limni tanlang.\n\n"
-            "🎂 Tug‘ilgan kunlar\n💳 To‘lovlar\n📊 Mening to‘lov holatim\n"
-            "📋 To‘lovlar tarixi\n📅 Tug‘ilgan kunlar ro‘yxati\n👤 Mening ma’lumotlarim"
-        )
-        self._send(chat_id, text, main_menu(self._is_admin(telegram_id)))
+    _send = send
 
-    def _start(self, chat_id: int, user: dict[str, Any]) -> None:
+    def planned_participants(self) -> int:
+        value = integer_amount(self.repo.get_setting("planned_participants", DEFAULT_PLANNED_PARTICIPANTS), DEFAULT_PLANNED_PARTICIPANTS)
+        return value if 1 <= value <= 500 else DEFAULT_PLANNED_PARTICIPANTS
+
+    def has_access(self, telegram_id: int, member: dict[str, Any] | None) -> bool:
+        """Full features: the administrator always; others only in ACTIVE_MODE when approved."""
+        if self.is_admin(telegram_id):
+            return True
+        return self.mode() == MODE_ACTIVE and member_approved(member)
+
+    # ------------------------------------------------------------------
+    # Telegram command menus (setMyCommands + scopes)
+    # ------------------------------------------------------------------
+    def sync_commands(self, force: bool = False) -> None:
+        if not hasattr(self.telegram, "set_commands"):
+            return
+        mode = self.mode()
+        marker = f"{COMMANDS_VERSION}:{mode}"
+        if not force and self.repo.get_setting("telegram_commands_state") == marker:
+            return
+        user_commands = ACTIVE_COMMANDS if mode == MODE_ACTIVE else REGISTRATION_COMMANDS
+        admin_commands = ACTIVE_COMMANDS + [ADMIN_COMMAND]
+        for language in (None, "uz"):
+            self.telegram.set_commands(user_commands, language_code=language)
+        for language in (None, "uz"):
+            try:
+                self.telegram.set_commands(
+                    admin_commands, scope={"type": "chat", "chat_id": self.settings.admin_id}, language_code=language
+                )
+            except TelegramError:
+                logger.warning("Administrator command scope could not be set yet")
+        self.repo.set_setting("telegram_commands_state", marker)
+
+    # ------------------------------------------------------------------
+    # /start and registration
+    # ------------------------------------------------------------------
+    def welcome(self, chat_id: int, telegram_id: int, member: dict[str, Any] | None) -> None:
+        admin = self.is_admin(telegram_id)
+        lines = ["🎂 <b>RIAX Birthday</b> 🌹💐\n", "🌸 Assalomu alaykum, aziz hamkasb!\n"]
+        if admin and self.mode() != MODE_ACTIVE:
+            lines.append("🛠 Rejim: <b>Ro‘yxatdan o‘tish</b> (REGISTRATION_MODE). Xodimlar uchun faqat /start ochiq; siz barcha bo‘limlarni sinab ko‘rishingiz mumkin.\n")
+        if admin and not member:
+            lines.append("ℹ️ Siz hali ishtirokchi sifatida ro‘yxatdan o‘tmagansiz. /start → ✅ Ha orqali ro‘yxatdan o‘ting.\n")
+        lines.append("Kerakli bo‘limni tanlang 👇")
+        self.send(chat_id, "\n".join(lines), main_menu(admin))
+
+    _welcome = welcome
+
+    def start(self, chat_id: int, user: dict[str, Any]) -> None:
         telegram_id = int(user["id"])
-        member = self._member(telegram_id)
-        if self._is_admin(telegram_id):
-            self._welcome(chat_id, telegram_id, member)
+        member = self.member_by_telegram(telegram_id)
+        admin = self.is_admin(telegram_id)
+        if member_approved(member):
+            if self.has_access(telegram_id, member):
+                self.welcome(chat_id, telegram_id, member)
+            else:
+                self.send(chat_id, APPROVED_WAITING)
             return
-        if member and member.get("is_active"):
-            self._welcome(chat_id, telegram_id, member)
+        if member and member.get("approval_status") == "pending" and not admin:
+            self.send(chat_id, PENDING_WAITING)
             return
-        if member and member.get("approval_status") == "pending":
-            status = member.get("approval_status", "pending")
-            message = (
-                "🌷 Ro‘yxatdan o‘tish so‘rovingiz administrator tasdig‘ini kutmoqda."
-                if status == "pending"
-                else "❌ Avvalgi so‘rovingiz rad etilgan."
-            )
-            self._send(chat_id, message)
+        if member and member.get("approval_status") == "deactivated" and not admin:
+            self.send(chat_id, "🔒 Ishtirokingiz administrator tomonidan to‘xtatilgan. Savollar bo‘lsa, administratorga murojaat qiling.")
             return
-        self._send(
-            chat_id,
+        text = (
             "🎂 <b>RIAX Birthday</b> 🌹💐\n\n"
             "🌸 Assalomu alaykum!\n\nBotimizga xush kelibsiz!\n\n"
-            "🎁 Siz tug‘ilgan kun uchun pul yig‘ishda ishtirok etasizmi?",
-            registration_choice(),
+            "🎁 Siz tug‘ilgan kun uchun pul yig‘ishda ishtirok etasizmi?"
         )
+        if admin:
+            text += "\n\n⚙️ Administrator paneli: /admin"
+        self.send(chat_id, text, registration_choice())
 
-    def _deny_member(self, chat_id: int) -> None:
-        self._send(
-            chat_id,
-            "🔒 Bu bo‘lim faqat administrator tasdiqlagan RIAX xodimlari uchun ochiq.\n"
-            "Ro‘yxatdan o‘tish uchun /start buyrug‘ini yuboring.",
-        )
+    _start = start
 
-    def _birthdays(self, chat_id: int) -> None:
-        today = datetime.now(self.settings.timezone).date()
-        entries = self.repo.list_birthday_entries()
-        month_entries = [row for row in entries if int(row.get("birth_month") or 0) == today.month]
-        if not month_entries:
-            self._send(chat_id, "🎂 Tug‘ilgan kun ma’lumotlari hali kiritilmagan.")
+    def _registration_callback(self, chat_id: int, telegram_id: int, action: str) -> None:
+        member = self.member_by_telegram(telegram_id)
+        if action in ("yes", "edit", "confirm") and member_approved(member):
+            self.repo.clear_state(telegram_id)
+            self.start(chat_id, {"id": telegram_id})
             return
-        unit = integer_amount(self.repo.get_setting("default_amount", DEFAULT_UNIT_AMOUNT), DEFAULT_UNIT_AMOUNT)
-        lines = [f"🌸 <b>{MONTHS[today.month - 1].upper()} OYIDAGI TUG‘ILGAN KUNLAR</b> 🌸\n", f"🎂 Jami: {len(month_entries)} ta.\n"]
-        for period in (1, 2):
-            rows = scheduled_entries(entries, today.year, today.month, period)
-            lines.append(f"🌷 Oyning {'birinchi' if period == 1 else 'ikkinchi'} yarmi:")
-            lines.extend(f"{row['birth_day']}-{MONTHS[today.month - 1].lower()} — {html.escape(str(row['full_name']))}." for row in rows)
-            lines.append(f"💰 To‘lov: {money(collection_amount(len(rows), unit))} so‘m.")
-            lines.append(f"📅 Eslatma: {reminder_day(period)}-{MONTHS[today.month - 1].lower()}.\n")
-        lines.append(f"💵 Oylik jami: {money(collection_amount(len(month_entries), unit))} so‘m.")
-        self._send(chat_id, "\n".join(lines), inline(navigation()))
-
-    def _calendar_menu(self, chat_id: int) -> None:
-        counts = {month: 0 for month in range(1, 13)}
-        for row in self.repo.list_birthday_entries():
-            counts[int(row["birth_month"])] += 1
-        icons = ["❄️", "❄️", "🌱", "🌷", "🌸", "☀️", "🌻", "☀️", "🍂", "🍁", "🍂", "❄️"]
-        rows = [[(f"{icons[index]} {MONTHS[index]} · {counts[index + 1]} ta", f"calendar:{index + 1}")] for index in range(12)]
-        rows.extend(navigation())
-        self._send(chat_id, "📅 <b>Tug‘ilgan kunlar ro‘yxati</b>\n\nOyni tanlang:", inline(rows))
-
-    def _calendar_month(self, chat_id: int, month: int) -> None:
-        rows = sorted([row for row in self.repo.list_birthday_entries() if int(row["birth_month"]) == month], key=lambda row: (row["birth_day"], row["full_name"]))
-        unit = integer_amount(self.repo.get_setting("default_amount", DEFAULT_UNIT_AMOUNT), DEFAULT_UNIT_AMOUNT)
-        lines = [f"📅 <b>{MONTHS[month - 1]}</b> — {len(rows)} ta\n"]
-        lines.extend(f"🎂 {row['birth_day']}-{MONTHS[month - 1].lower()} — {html.escape(str(row['full_name']))}" for row in rows)
-        lines.append(f"\n💰 Rejalashtirilgan to‘lov: {money(collection_amount(len(rows), unit))} so‘m")
-        self._send(chat_id, "\n".join(lines), inline(navigation("menu:calendar")))
-
-    def _profile(self, chat_id: int, member: dict[str, Any]) -> None:
-        birthday = parse_date(member.get("birthday"))
-        self._send(chat_id, "👤 <b>MENING MA’LUMOTLARIM</b>\n\n" f"Ism-familiya: {html.escape(str(member.get('full_name', '—')))}\n" f"Tug‘ilgan sana: {birthday.strftime('%d.%m.%Y') if birthday else '—'}\n" "Holati: ✅ Faol", inline(navigation()))
-
-    def _collection_entries(self, collection: dict[str, Any]) -> list[dict[str, Any]]:
-        rows = [
-            self.repo.get_birthday_entry(value)
-            for value in (collection.get("birthday_entry_ids") or [])
-        ]
-        return [row for row in rows if row]
-
-    def _payment_breakdown(
-        self, member: dict[str, Any], collection: dict[str, Any]
-    ) -> tuple[dict[str, str], int, int, bool]:
-        """Calculate per-birthday status without counting overlapping receipts twice."""
-        entries = self._collection_entries(collection)
-        exclude_celebrant = bool(collection.get("exclude_celebrants", False))
-        item_status = {
-            str(row["id"]): (
-                "exempt"
-                if exclude_celebrant and str(row.get("linked_member_id")) == str(member.get("id"))
-                else "unpaid"
-            )
-            for row in entries
-        }
-        payments = self.repo.payment_items(member["id"], collection["id"])
-        rejected = False
-        approved_total = pending_total = 0
-        for payment in sorted(payments, key=lambda row: str(row.get("submitted_at") or row.get("paid_at") or "")):
-            status = str(payment.get("status") or "unpaid")
-            rejected = rejected or status == "rejected"
-            linked = [str(value) for value in (payment.get("birthday_ids") or [])]
-            if not linked and payment.get("payment_scope") == "collection":
-                linked = list(item_status)
-            for birthday_id in linked:
-                if birthday_id not in item_status or item_status[birthday_id] in ("approved", "exempt"):
-                    continue
-                if status == "approved":
-                    item_status[birthday_id] = "approved"
-                elif status == "pending" and item_status[birthday_id] != "approved":
-                    item_status[birthday_id] = "pending"
-                elif status == "rejected" and item_status[birthday_id] == "unpaid":
-                    item_status[birthday_id] = "rejected"
-        unit = integer_amount(collection.get("unit_amount"), DEFAULT_UNIT_AMOUNT)
-        approved_total = sum(unit for status in item_status.values() if status == "approved")
-        pending_total = sum(unit for status in item_status.values() if status == "pending")
-        return item_status, approved_total, pending_total, rejected
-
-    def _collection_totals(
-        self, member: dict[str, Any], collection: dict[str, Any]
-    ) -> tuple[int, int, int]:
-        expected = self.reminders.personal_amount(collection, member)
-        entries = self._collection_entries(collection)
-        if entries:
-            _, approved, pending, _ = self._payment_breakdown(member, collection)
-        else:
-            payments = self.repo.payment_items(member["id"], collection["id"])
-            approved = sum(integer_amount(row.get("amount")) for row in payments if row.get("status") == "approved")
-            pending = sum(integer_amount(row.get("amount")) for row in payments if row.get("status") == "pending")
-        approved = min(expected, approved)
-        pending = min(max(0, expected - approved), pending)
-        return expected, approved, pending
-
-    def _receipt_selection(
-        self, chat_id: int, member: dict[str, Any], collection: dict[str, Any]
-    ) -> None:
-        entries = self._collection_entries(collection)
-        if not entries:
-            amount = self.reminders.personal_amount(collection, member)
-            self.repo.set_state(
-                int(member["telegram_id"]),
-                "payment_receipt_confirm",
-                {"collection_id": collection["id"], "birthday_ids": [], "amount": amount, "payment_scope": "collection"},
-            )
-            self._send(
+        if action in ("yes", "edit", "confirm") and member and member.get("approval_status") == "pending" and not self.is_admin(telegram_id):
+            self.repo.clear_state(telegram_id)
+            self.send(chat_id, PENDING_WAITING)
+            return
+        if action == "no":
+            self.repo.clear_state(telegram_id)
+            self.send(
                 chat_id,
-                f"💰 To‘lov miqdori: <b>{money(amount)} so‘m</b>\n\nTasdiqlaysizmi?",
-                inline([[('✅ Tasdiqlash', f"pay:confirm:{collection['id']}:all")], [('⬅️ Orqaga', 'menu:payment')]]),
+                "🌷 Ushbu bot Raqamli iqtisodiyot va axborot xavfsizligi kafedrasining ayol xodimlari "
+                "tug‘ilgan kunlari uchun pul yig‘ishga mo‘ljallangan.\n\n💐 E’tiboringiz uchun tashakkur!",
             )
-            return
-        statuses, _, _, _ = self._payment_breakdown(member, collection)
-        eligible = [row for row in entries if statuses.get(str(row["id"])) not in ("approved", "exempt")]
-        if not eligible:
-            self._send(chat_id, "✅ Ushbu yig‘imdagi barcha to‘lovlaringiz tasdiqlangan.")
-            return
-        unit = integer_amount(collection.get("unit_amount"), DEFAULT_UNIT_AMOUNT)
-        rows = [[(f"📎 Qolgan barchasi — {money(unit * len(eligible))} so‘m", f"pay:scope:{collection['id']}:all")]]
-        rows.extend(
-            [(f"🎂 {entry['birth_day']}-{MONTHS[int(entry['birth_month']) - 1].lower()} — {str(entry['full_name'])[:28]}", f"pay:scope:{collection['id']}:{entry['id']}")]
-            for entry in eligible
-        )
-        rows.extend(navigation("menu:payment"))
-        self._send(
-            chat_id,
-            "📎 <b>CHEK YUBORISH</b>\n\nBirgalikdagi qolgan to‘lovni yoki alohida tug‘ilgan kunni tanlang:",
-            inline(rows),
-        )
-
-    def _status(self, chat_id: int, member: dict[str, Any], offset: int = 0) -> None:
-        today = datetime.now(self.settings.timezone).date()
-        absolute = today.year * 12 + today.month - 1 + max(-24, min(24, offset))
-        year, month_index = divmod(absolute, 12)
-        month = month_index + 1
-        entries = self.repo.list_birthday_entries()
-        collections = {int(row.get("collection_period") or 0): row for row in self.repo.list_month_collections(year, month)}
-        unit = integer_amount(self.repo.get_setting("default_amount", DEFAULT_UNIT_AMOUNT), DEFAULT_UNIT_AMOUNT)
-        lines = ["🌸 <b>MENING TO‘LOV HOLATIM</b> 🌸\n", f"👤 Xodim: {html.escape(str(member.get('full_name', '—')))}", f"📅 Oy: {MONTHS[month - 1]} {year}\n", "━━━━━━━━━━━━━━"]
-        planned = paid_total = pending_total = 0
-        receipt_buttons = []
-        for period in (1, 2):
-            rows = scheduled_entries(entries, year, month, period)
-            start, end = period_bounds(year, month, period)
-            own = sum(str(row.get("linked_member_id")) == str(member.get("id")) for row in rows)
-            exclude = bool(self.repo.get_setting("exclude_celebrants", False))
-            amount = collection_amount(max(0, len(rows) - (own if exclude else 0)), unit)
-            planned += amount
-            collection = collections.get(period)
-            status = "➖ Ushbu davrda tug‘ilgan kun mavjud emas" if not rows else "🕒 Yig‘im hali boshlanmagan"
-            if collection:
-                item_status, approved, pending, rejected = self._payment_breakdown(member, collection)
-                paid_total += min(amount, approved)
-                pending_total += min(max(0, amount - approved), pending)
-                if amount and approved >= amount:
-                    status = "✅ To‘langan"
-                elif pending:
-                    status = "⏳ Tasdiqlash kutilmoqda"
-                elif rejected:
-                    status = "⚠️ Chek rad etilgan"
-                else:
-                    status = "❌ To‘lanmagan"
-                receipt_buttons.append([(f"📎 {period}-yig‘im uchun chek", f"pay:receipt:{collection['id']}")])
-            people = "\n".join(f"{row['birth_day']}-{MONTHS[month - 1].lower()} — {html.escape(str(row['full_name']))}" for row in rows) or "—"
-            lines.extend([f"\n🌷 {period}-yig‘im", f"📅 Davr: {start}–{end}-{MONTHS[month - 1].lower()}", f"🎂 Tug‘ilgan kunlar: {len(rows)} ta", f"💐 Tug‘ilgan kun egalari:\n{people}", f"💰 To‘lov miqdori: {money(amount)} so‘m", f"Holati: {status}\n", "━━━━━━━━━━━━━━"])
-            if collection and rows:
-                detail_icons = {"approved": "✅", "pending": "⏳", "rejected": "⚠️", "unpaid": "❌", "exempt": "🎁"}
-                detail_names = {"approved": "To‘langan", "pending": "Tasdiqlash kutilmoqda", "rejected": "Chek rad etilgan", "unpaid": "To‘lanmagan", "exempt": "To‘lovdan ozod qilingan"}
-                lines.append("\n".join(
-                    f"{detail_icons[item_status.get(str(row['id']), 'unpaid')]} {row['birth_day']}-{MONTHS[month - 1].lower()} — {html.escape(str(row['full_name']))} — {money(unit)} so‘m — {detail_names[item_status.get(str(row['id']), 'unpaid')]}"
-                    for row in rows
-                ))
-        remaining = max(0, planned - paid_total - pending_total)
-        completion = round(paid_total / planned * 100) if planned else 100
-        lines.extend([f"\n💵 Oylik jami to‘lov: {money(planned)} so‘m", f"✅ To‘langan: {money(paid_total)} so‘m", f"⏳ Tasdiqlash kutilmoqda: {money(pending_total)} so‘m", f"❌ Qolgan to‘lov: {money(remaining)} so‘m", f"📊 To‘lov bajarilishi: {completion}%"])
-        receipt_buttons.append([("◀️ Oldingi oy", f"menu:status:{offset - 1}"), ("▶️ Keyingi oy", f"menu:status:{offset + 1}")])
-        receipt_buttons.extend(navigation())
-        self._send(chat_id, "\n".join(lines), inline(receipt_buttons))
-
-    def _calendar(self, chat_id: int, offset: int = 0) -> None:
-        if not -24 <= offset <= 24:
-            offset = 0
-        today = datetime.now(self.settings.timezone).date()
-        absolute = today.year * 12 + today.month - 1 + offset
-        year, month_index = divmod(absolute, 12)
-        month = month_index + 1
-        rows = []
-        for member in self.repo.list_active_members():
-            birthday = parse_date(member.get("birthday"))
-            if birthday and birthday.month == month:
-                rows.append((birthday.day, str(member.get("full_name", "—"))))
-        rows.sort()
-        lines = [f"🗓 <b>{MONTHS[month - 1]} {year}</b>\n"]
-        if rows:
-            lines.extend(f"🌷 {day:02d} — {html.escape(name)}" for day, name in rows)
-        else:
-            lines.append("Bu oyda tug‘ilgan kunlar yo‘q.")
-        keyboard = inline(
-            [[("⬅️ Oldingi oy", f"menu:calendar:{offset - 1}"), ("Keyingi oy ➡️", f"menu:calendar:{offset + 1}")]]
-        )
-        self._send(chat_id, "\n".join(lines), keyboard)
-
-    def _payment(self, chat_id: int, member: dict[str, Any], collection_id: Any = None) -> None:
-        collections = self.repo.list_collections("active")
-        if collection_id is not None:
-            collections = [item for item in collections if str(item.get("id")) == str(collection_id)]
-        if not collections:
-            self._send(chat_id, "🌷 Hozirda faol yig‘im mavjud emas.")
-            return
-        card = self.repo.get_setting("payment_card", {}) or {}
-        for collection in collections:
-            expected, approved, pending = self._collection_totals(member, collection)
-            if expected and approved >= expected:
-                status = "✅ To‘lov tasdiqlandi"
-            elif pending:
-                status = "⏳ Tasdiqlash jarayonida"
-            else:
-                status = "❌ To‘lanmagan"
-            entries = self._collection_entries(collection)
-            people = ", ".join(str(row.get("full_name") or "—") for row in entries) or "—"
-            text = (
-                f"💳 <b>{html.escape(str(collection.get('title', 'Yig‘im')))}</b>\n\n"
-                f"💐 Tug‘ilgan kun egalari: {html.escape(people)}\n"
-                f"💰 To‘lov miqdori: <b>{money(expected)} so‘m</b>\n"
-                f"⏳ Muddat: {html.escape(str(collection.get('deadline') or '—'))}\n"
-                f"💳 Karta: <code>{html.escape(str(card.get('number', '—')))}</code>\n"
-                f"👤 Karta egasi: {html.escape(str(card.get('holder', '—')))}\n"
-                f"📌 Holat: {status}"
-            )
-            keyboard = self.reminders._keyboard(collection)
-            keyboard["inline_keyboard"].append([{"text": "⬅️ Orqaga", "callback_data": "menu:home"}])
-            self._send(chat_id, text, keyboard)
-
-    def _history(self, chat_id: int, member: dict[str, Any], period: str = "all") -> None:
-        payments = self.repo.list_payments(member_id=member["id"])
-        today = datetime.now(self.settings.timezone).date()
-        filtered = []
-        for payment in payments:
-            paid = parse_date(payment.get("paid_at"))
-            if period == "month" and (not paid or (paid.year, paid.month) != (today.year, today.month)):
-                continue
-            if period == "year" and (not paid or paid.year != today.year):
-                continue
-            filtered.append(payment)
-        lines = ["📜 <b>To‘lovlar tarixi</b>\n"]
-        total = 0.0
-        if not filtered:
-            lines.append("Tanlangan davr bo‘yicha to‘lovlar topilmadi.")
-        for payment in filtered[:30]:
-            collection = self.repo.get_collection(payment.get("collection_id")) or {}
-            status = PAYMENT_STATUSES.get(payment.get("status"), str(payment.get("status", "—")))
-            paid = parse_date(payment.get("paid_at"))
-            lines.append(
-                f"• <b>{html.escape(str(collection.get('title', 'Yig‘im')))}</b>\n"
-                f"  {money(payment.get('amount'))} so‘m · {paid.strftime('%d.%m.%Y') if paid else '—'}\n"
-                f"  {status}"
-            )
-            if payment.get("status") == "approved":
-                try:
-                    total += float(payment.get("amount") or 0)
-                except (TypeError, ValueError):
-                    pass
-        lines.append(f"\n✅ Tasdiqlangan jami: <b>{money(total)} so‘m</b>")
-        keyboard = inline(
-            [[("Joriy oy", "history:month"), ("Joriy yil", "history:year"), ("Barchasi", "history:all")]]
-        )
-        self._send(chat_id, "\n".join(lines), keyboard)
-
-    def _admin_panel(self, chat_id: int) -> None:
-        self._send(chat_id, "⚙️ <b>Administrator paneli</b>\n\nKerakli bo‘limni tanlang.", admin_menu())
-
-    def _admin_requests(self, chat_id: int) -> None:
-        pending = self.repo.list_pending_members()
-        if not pending:
-            self._send(chat_id, "📨 Yangi ro‘yxatdan o‘tish so‘rovlari yo‘q.")
-            return
-        for member in pending:
-            birthday = parse_date(member.get("birthday"))
-            text = (
-                "📨 <b>Ro‘yxatdan o‘tish so‘rovi</b>\n\n"
-                f"👤 {html.escape(str(member.get('full_name', '—')))}\n"
-                f"🎂 {birthday.strftime('%d.%m.%Y') if birthday else '—'}\n"
-                f"🆔 <code>{member.get('telegram_id', '—')}</code>"
-            )
-            self._send(
-                chat_id,
-                text,
-                inline(
-                    [[("✅ Tasdiqlash", f"member:approve:{member['id']}"), ("❌ Rad etish", f"member:reject:{member['id']}")]]
-                ),
-            )
-
-    def _admin_members(self, chat_id: int, birthdays: bool = False) -> None:
-        members = self.repo.list_active_members()
-        title = "🎂 Tug‘ilgan kunlarni boshqarish" if birthdays else "👥 Xodimlarni boshqarish"
-        lines = [f"<b>{title}</b>\n"]
-        rows = []
-        for member in members:
-            birthday = parse_date(member.get("birthday"))
-            lines.append(
-                f"• {html.escape(str(member.get('full_name', '—')))} — "
-                f"{birthday.strftime('%d.%m') if birthday else '—'}"
-            )
-            if birthdays:
-                rows.append([(f"✏️ {str(member.get('full_name', '—'))[:25]}", f"member:birthday:{member['id']}")])
-            else:
-                rows.append(
-                    [
-                        (f"✏️ {str(member.get('full_name', '—'))[:20]}", f"member:edit:{member['id']}"),
-                        ("🚫", f"member:deactivate:{member['id']}"),
-                    ]
-                )
-        if not birthdays:
-            rows.append([("➕ Xodim qo‘shish", "admin:add_member")])
-        self._send(chat_id, "\n".join(lines), inline(rows) if rows else None)
-
-    def _dashboard(self, chat_id: int) -> None:
-        today = datetime.now(self.settings.timezone).date()
-        members = self.repo.list_active_members()
-        schedule = self.repo.list_birthday_entries()
-        monthly_birthdays = sum(1 for item in schedule if int(item.get("birth_month") or 0) == today.month)
-        active = self.repo.list_collections("active")
-        collection = active[-1] if active else None
-        payments = self.repo.list_payments(collection_id=collection["id"]) if collection else []
-        paid = [item for item in payments if item.get("status") == "approved"]
-        pending = [item for item in payments if item.get("status") == "pending"]
-        celebrants = self.reminders._celebrant_ids(collection) if collection else set()
-        eligible = [member for member in members if str(member.get("id")) not in celebrants]
-        paid_ids = {str(item.get("member_id")) for item in paid}
-        unpaid = sum(1 for member in eligible if str(member.get("id")) not in paid_ids)
-        collected = sum(float(item.get("amount") or 0) for item in paid)
-        completion = round((len(paid_ids) / len(eligible) * 100), 1) if eligible else 0
-        next_reminder = self._next_reminder(today, active)
-        amount = collection.get("amount") if collection else self.repo.get_setting("default_amount", 0)
-        text = (
-            "📊 <b>RIAX BIRTHDAY — MONITORING</b> 📊\n\n"
-            f"👥 Jadvaldagi xodimlar: <b>{len(schedule)}</b>\n"
-            f"👤 Botga ro‘yxatdan o‘tganlar: <b>{len(members)}</b>\n"
-            f"🎂 Joriy oy tug‘ilgan kunlari: <b>{monthly_birthdays}</b>\n"
-            f"💰 To‘lov miqdori: <b>{money(amount)} so‘m</b>\n"
-            f"✅ To‘lov qilganlar: <b>{len(paid_ids)}</b>\n"
-            f"❌ To‘lov qilmaganlar: <b>{unpaid}</b>\n"
-            f"⏳ Tasdiqlanmagan to‘lovlar: <b>{len(pending)}</b>\n"
-            f"💵 Yig‘ilgan mablag‘: <b>{money(collected)} so‘m</b>\n"
-            f"📈 To‘lov bajarilishi: <b>{completion}%</b>\n"
-            f"🔔 Keyingi eslatma: <b>{next_reminder}</b>"
-        )
-        self._send(chat_id, text)
-
-    def _next_reminder(self, today: date, collections: list[dict[str, Any]]) -> str:
-        dates: list[date] = []
-        for collection in collections:
-            value = parse_date(collection.get("reminder_date"))
-            if value and value >= today:
-                dates.append(value)
-            for follow_up in collection.get("follow_up_dates") or []:
-                value = parse_date(follow_up)
-                if value and value >= today:
-                    dates.append(value)
-        if dates:
-            return min(dates).strftime("%d.%m.%Y")
-        configured = [int(day) for day in (self.repo.get_setting("monthly_collection_days", []) or []) if str(day).isdigit()]
-        for month_delta in range(0, 3):
-            absolute = today.year * 12 + today.month - 1 + month_delta
-            year, month_index = divmod(absolute, 12)
-            month = month_index + 1
-            for day in sorted(configured):
-                try:
-                    candidate = date(year, month, day)
-                except ValueError:
-                    continue
-                if candidate >= today:
-                    return candidate.strftime("%d.%m.%Y")
-        return "belgilanmagan"
-
-    def _pending_payments(self, chat_id: int) -> None:
-        pending = self.repo.list_payments(status="pending")
-        if not pending:
-            self._send(chat_id, "✅ Tasdiqlash kutilayotgan to‘lovlar yo‘q.")
-            return
-        for payment in pending:
-            member = self.repo.get_member(payment.get("member_id")) or {}
-            collection = self.repo.get_collection(payment.get("collection_id")) or {}
-            self._send(
-                chat_id,
-                "🧾 <b>To‘lov tasdiqlanishi kutilmoqda</b>\n\n"
-                f"👤 {html.escape(str(member.get('full_name', '—')))}\n"
-                f"🎁 {html.escape(str(collection.get('title', '—')))}\n"
-                f"💰 {money(payment.get('amount'))} so‘m",
-                inline(
-                    [[("✅ Tasdiqlash", f"payment:approve:{payment['id']}"), ("❌ Rad etish", f"payment:reject:{payment['id']}")]]
-                ),
-            )
-
-    def _unpaid_members(self, collection: dict[str, Any]) -> list[tuple[dict[str, Any], int]]:
-        recipients: list[tuple[dict[str, Any], int]] = []
-        for member in self.repo.list_active_members():
-            if not member.get("telegram_id"):
-                continue
-            expected, approved, pending = self._collection_totals(member, collection)
-            remaining = max(0, expected - approved)
-            if remaining and pending == 0:
-                recipients.append((member, remaining))
-        return recipients
-
-    def _send_unpaid_reminders(self, collection: dict[str, Any]) -> dict[str, int]:
-        card = self.repo.get_setting("payment_card", {}) or {}
-        result = {"sent": 0, "failed": 0}
-        for member, remaining in self._unpaid_members(collection):
-            text = (
-                f"🌸 Hurmatli {html.escape(str(member.get('full_name', 'hamkasb')))}!\n\n"
-                "🎂 Navbatdagi tug‘ilgan kunlar uchun to‘lovingiz hali tasdiqlanmaganini eslatib o‘tamiz.\n\n"
-                f"💰 Qolgan to‘lov: {money(remaining)} so‘m.\n\n"
-                f"💳 Karta raqami: <code>{html.escape(str(card.get('number', '—')))}</code>\n"
-                f"📅 To‘lov muddati: {html.escape(str(collection.get('deadline') or '—'))}\n\n"
-                "💐 E’tiboringiz uchun tashakkur!"
-            )
-            try:
-                self._send(int(member["telegram_id"]), text, self.reminders._keyboard(collection))
-                result["sent"] += 1
-            except TelegramError:
-                logger.warning("Additional reminder delivery failed for one member")
-                result["failed"] += 1
-        return result
-
-    def _admin_reminders(self, chat_id: int) -> None:
-        collections = self.repo.list_collections()
-        if not collections:
-            self._send(chat_id, "🔔 Yig‘imlar hali yaratilmagan.")
-            return
-        rows = []
-        for item in collections:
-            title = str(item.get("title", "Yig‘im"))[:22]
-            if item.get("status") == "active":
-                rows.append([(f"🔔 {title}", f"collection:remind:{item['id']}"), ("🔒", f"collection:close:{item['id']}")])
-                rows.append([("❌ To‘lamaganlarga eslatma", f"collection:unpaid:{item['id']}")])
-            else:
-                rows.append([(f"▶️ {title}", f"collection:activate:{item['id']}")])
-            rows.append([("✏️ Tahrirlash", f"collection:edit:{item['id']}")])
-        self._send(chat_id, "🔔 <b>Yig‘imlarni boshqarish</b>", inline(rows))
-
-    def _bot_settings(self, chat_id: int) -> None:
-        greetings = bool(self.repo.get_setting("birthday_greetings_enabled", False))
-        private = bool(self.repo.get_setting("birthday_private_enabled", True))
-        exclude = bool(self.repo.get_setting("exclude_celebrants", False))
-        automation = bool(self.repo.get_setting("automation_enabled", False))
-        self._send(
-            chat_id,
-            "⚙️ <b>Bot sozlamalari</b>\n\n"
-            f"Tug‘ilgan kun tabrigi: {'✅' if greetings else '❌'}\n"
-            f"Shaxsiy tabrik: {'✅' if private else '❌'}\n"
-            "Eslatma kanali: <b>faqat shaxsiy Telegram</b>\n"
-            f"Tug‘ilgan kun egasini to‘lovdan ozod qilish: {'✅' if exclude else '❌'}\n"
-            f"Ommaviy avtomatik eslatmalar: {'✅' if automation else '❌'}",
-            inline(
-                [
-                    [("🎉 Tabrikni yoqish/o‘chirish", "settings:toggle:greetings")],
-                    [("💌 Shaxsiy tabrikni yoqish/o‘chirish", "settings:toggle:private")],
-                    [("🎂 Nishonlanuvchi istisnosi", "settings:toggle:exclude")],
-                    [("🚦 Avtomatik eslatmalarni yoqish/o‘chirish", "settings:toggle:automation")],
-                    [("⏰ Keyingi eslatma kunlari", "settings:followups")],
-                    [("✍️ Eslatma matni", "settings:reminder_text")],
-                ]
-            ),
-        )
-
-    def _export_excel(self, chat_id: int) -> None:
-        today = datetime.now(self.settings.timezone).date()
-        content = build_admin_report(self.repo, today)
-        filename = f"riax-birthday-{today:%Y-%m-%d}.xlsx"
-        self.telegram.send_document(chat_id, content, filename, "📊 RIAX Birthday hisoboti")
-        return
-        from openpyxl import Workbook
-        from openpyxl.styles import Font, PatternFill
-
-        workbook = Workbook()
-        members_sheet = workbook.active
-        members_sheet.title = "Xodimlar"
-        members_sheet.append(["ID", "F.I.Sh.", "Telegram ID", "Tug‘ilgan sana", "Faol"])
-        for member in self.repo.list_active_members():
-            members_sheet.append(
-                [member.get("id"), member.get("full_name"), member.get("telegram_id"), member.get("birthday"), member.get("is_active")]
-            )
-        payments_sheet = workbook.create_sheet("To‘lovlar")
-        payments_sheet.append(["Yig‘im", "Xodim", "Miqdor", "Holat", "To‘lov sanasi"])
-        for payment in self.repo.list_payments():
-            member = self.repo.get_member(payment.get("member_id")) or {}
-            collection = self.repo.get_collection(payment.get("collection_id")) or {}
-            payments_sheet.append(
-                [collection.get("title"), member.get("full_name"), payment.get("amount"), payment.get("status"), payment.get("paid_at")]
-            )
-        for sheet in workbook.worksheets:
-            for cell in sheet[1]:
-                cell.font = Font(bold=True, color="FFFFFF")
-                cell.fill = PatternFill("solid", fgColor="C45A84")
-            sheet.freeze_panes = "A2"
-            sheet.auto_filter.ref = sheet.dimensions
-            for column in sheet.columns:
-                letter = column[0].column_letter
-                sheet.column_dimensions[letter].width = min(max(len(str(cell.value or "")) for cell in column) + 2, 40)
-        output = io.BytesIO()
-        workbook.save(output)
-        filename = f"riax-birthday-{datetime.now(self.settings.timezone):%Y-%m-%d}.xlsx"
-        self.telegram.send_document(chat_id, output.getvalue(), filename, "📊 RIAX Birthday hisoboti")
-
-    def _set_admin_state(self, telegram_id: int, chat_id: int, state: str, prompt: str, data: dict[str, Any] | None = None) -> None:
-        self.repo.set_state(telegram_id, state, data)
-        self._send(chat_id, prompt)
-
-    def _admin_callback(self, chat_id: int, telegram_id: int, data: str) -> None:
-        if data == "admin:panel":
-            self._admin_panel(chat_id)
-        elif data == "admin:requests":
-            self._admin_requests(chat_id)
-        elif data == "admin:members":
-            self._admin_members(chat_id)
-        elif data == "admin:birthdays":
-            self._admin_members(chat_id, birthdays=True)
-        elif data == "admin:import":
-            self._set_admin_state(telegram_id, chat_id, "admin_import_file", "📥 Yillik tug‘ilgan kunlar jadvalini <b>.xlsx</b> fayl shaklida yuboring.\n\nFayl avval ko‘rib chiqiladi; tasdiqsiz import qilinmaydi.")
-        elif data == "admin:import_confirm":
+        elif action in ("yes", "edit"):
+            self.repo.set_state(telegram_id, "registration_name")
+            self.send(chat_id, "👤 Ismingiz va familiyangizni kiriting.")
+        elif action == "confirm":
             state = self.repo.get_state(telegram_id) or {}
-            if state.get("state") != "admin_import_confirm":
-                self._send(chat_id, "❌ Tasdiqlanadigan import topilmadi.")
+            if state.get("state") != "registration_confirm":
+                self.send(chat_id, "❌ Tasdiqlanadigan ma’lumot topilmadi. /start ni qayta yuboring.")
             else:
-                values = state.get("data") or {}
-                result = self.repo.import_birthday_entries(values.get("rows") or [], values.get("file_name", "schedule.xlsx"), telegram_id)
-                self.repo.clear_state(telegram_id)
-                self._send(chat_id, f"✅ Yillik jadval import qilindi.\n\nYangi: {result['created']} ta\nYangilangan: {result['updated']} ta")
-        elif data == "admin:dashboard":
-            self._dashboard(chat_id)
-        elif data == "admin:payments":
-            self._pending_payments(chat_id)
-        elif data == "admin:reminders":
-            self._admin_reminders(chat_id)
-        elif data == "admin:excel":
-            self._export_excel(chat_id)
-        elif data == "admin:settings":
-            self._bot_settings(chat_id)
-        elif data in ("admin:greetings",):
-            self._bot_settings(chat_id)
-        elif data == "admin:reminder_text":
-            self._set_admin_state(telegram_id, chat_id, "admin_reminder_text", "💌 Eslatma matnini kiriting. Maydonlar: <code>{month_name} {birthday_list} {birthday_count} {unit_amount} {personal_amount} {card_number} {cardholder_name} {deadline}</code>")
-        elif data == "admin:preview":
-            active = self.repo.list_collections("active")
-            if not active:
-                self._send(chat_id, "ℹ️ Oldindan ko‘rish uchun faol yig‘im mavjud emas.")
-            else:
-                admin_member = self._member(telegram_id) or {"id": "admin", "full_name": "Administrator"}
-                self._send(chat_id, "👁 <b>XABAR OLDINDAN KO‘RISH</b>\n\n" + self.reminders._message(active[0], admin_member), self.reminders._keyboard(active[0]))
-        elif data == "admin:test_mode":
-            self._set_admin_state(telegram_id, chat_id, "admin_test_mode", "🧪 <code>YYYY-MM | davr</code> formatida kiriting. Masalan: <code>2027-01 | 1</code>")
-        elif data == "admin:schedule":
-            self._set_admin_state(telegram_id, chat_id, "admin_schedule", "📅 Eslatma kunlarini kiriting. Standart: <code>5,15</code>")
-        elif data == "admin:amount":
-            self._set_admin_state(telegram_id, chat_id, "admin_amount", "💰 Bitta tug‘ilgan kun uchun standart to‘lov miqdorini butun so‘mda kiriting:")
-        elif data == "admin:card":
-            self._set_admin_state(telegram_id, chat_id, "admin_card", "💳 Karta raqami va egasini quyidagicha kiriting:\n<code>8600... | F.I.Sh.</code>")
-        elif data == "admin:new_collection":
-            self._set_admin_state(
-                telegram_id,
-                chat_id,
-                "admin_new_collection",
-                "➕ Ma’lumotlarni bitta xabarda kiriting:\n"
-                "<code>Nomi | nishonlanuvchi ID(lar) | summa | to‘lov muddati | eslatma sanasi</code>\n\n"
-                "IDlar vergul bilan, sanalar YYYY-MM-DD formatida yoziladi. Xodim IDlarini “Xodimlarni boshqarish” bo‘limidan ko‘ring.",
-            )
-        elif data == "admin:add_member":
-            self._set_admin_state(
-                telegram_id,
-                chat_id,
-                "admin_add_member",
-                "➕ <code>F.I.Sh. | DD.MM.YYYY | Telegram ID (ixtiyoriy)</code> formatida kiriting:",
-            )
+                self.submit_registration(chat_id, telegram_id, state)
 
-    def _member_callback(self, chat_id: int, telegram_id: int, data: str) -> None:
-        match = re.fullmatch(r"member:(approve|reject|deactivate|birthday|edit):([A-Za-z0-9_-]+)", data)
-        if not match:
-            self._send(chat_id, "❌ Noto‘g‘ri amal.")
+    def _registration_name(self, chat_id: int, telegram_id: int, text: str) -> None:
+        name = re.sub(r"\s+", " ", text).strip()
+        if not 3 <= len(name) <= 100 or any(char.isdigit() for char in name) or len(normalize_name(name)) < 3:
+            self.send(chat_id, "❌ Ism va familiyani to‘liq, raqamlarsiz kiriting.\n\nMasalan: Madina Karimova")
             return
-        action, member_id = match.groups()
-        member = self.repo.get_member(member_id)
-        if not member:
-            self._send(chat_id, "❌ Xodim topilmadi.")
-            return
-        if action == "approve":
-            self.repo.update_member(member_id, {"is_active": True, "approval_status": "approved"})
-            self._send(chat_id, f"✅ {html.escape(str(member.get('full_name')))} tasdiqlandi.")
-            if member.get("telegram_id"):
-                self._send(
-                    int(member["telegram_id"]),
-                    "🌸 <b>Tabriklaymiz, aziz hamkasb!</b>\n\n"
-                    "✅ Siz RIAX Birthday jamoasiga muvaffaqiyatli qo‘shildingiz!\n\n"
-                    "Endilikda tug‘ilgan kunlar va pul yig‘imlari haqidagi eslatmalar shaxsiy Telegramingizga avtomatik yuboriladi.\n\n"
-                    "💝 Har bir tug‘ilgan kun — umumiy quvonch!",
-                    main_menu(False),
-                )
-        elif action == "reject":
-            self.repo.update_member(member_id, {"is_active": False, "approval_status": "rejected"})
-            self._send(chat_id, "❌ So‘rov rad etildi.")
-            if member.get("telegram_id"):
-                self._send(int(member["telegram_id"]), "❌ Ro‘yxatdan o‘tish so‘rovingiz rad etildi.")
-        elif action == "deactivate":
-            self.repo.update_member(member_id, {"is_active": False, "approval_status": "deactivated"})
-            self._send(chat_id, "🚫 Xodim faolsizlantirildi.")
-        elif action == "birthday":
-            self._set_admin_state(
-                telegram_id,
-                chat_id,
-                "admin_birthday",
-                f"🎂 Yangi sanani DD.MM.YYYY formatida kiriting ({html.escape(str(member.get('full_name')))}):",
-                {"member_id": member_id},
-            )
-        else:
-            self._set_admin_state(
-                telegram_id,
-                chat_id,
-                "admin_member_edit",
-                "✏️ <code>F.I.Sh. | DD.MM.YYYY | Telegram ID</code> formatida yangi ma’lumotlarni kiriting:",
-                {"member_id": member_id},
-            )
+        self.repo.set_state(telegram_id, "registration_birthday", {"full_name": name})
+        self.send(chat_id, "🎂 Tug‘ilgan kuningiz, oyingiz va yilingizni kiriting.\n\nMasalan: 15.05.1995")
 
-    def _payment_callback(self, chat_id: int, data: str) -> None:
-        match = re.fullmatch(r"payment:(approve|reject):([A-Za-z0-9_-]+)", data)
-        if not match:
-            self._send(chat_id, "❌ Noto‘g‘ri to‘lov amali.")
-            return
-        action, payment_id = match.groups()
-        if action == "reject":
-            payment = self.repo.get_payment_by_id(payment_id)
-            if not payment:
-                self._send(chat_id, "❌ To‘lov topilmadi.")
-                return
-            self.repo.set_state(
-                self.settings.admin_id,
-                "admin_payment_rejection_reason",
-                {"payment_id": payment_id},
-            )
-            self._send(chat_id, "✍️ Chekni rad etish sababini yozing.")
-            return
-        payment = self.repo.update_payment(payment_id, "approved")
-        if not payment:
-            self._send(chat_id, "❌ To‘lov topilmadi.")
-            return
-        self._send(chat_id, "✅ To‘lov tasdiqlandi.")
-        member = self.repo.get_member(payment.get("member_id")) or {}
-        collection = self.repo.get_collection(payment.get("collection_id")) or {}
-        if member.get("telegram_id"):
-            self._send(
-                int(member["telegram_id"]),
-                "🌸 To‘lovingiz muvaffaqiyatli tasdiqlandi!\n\n"
-                f"💰 Summa: {money(payment.get('amount'))} so‘m\n"
-                f"📅 Yig‘im: {html.escape(str(collection.get('title', '—')))}\n\n"
-                "💐 E’tiboringiz uchun tashakkur!",
-            )
-
-    def _collection_callback(self, chat_id: int, data: str) -> None:
-        match = re.fullmatch(r"collection:(remind|close|activate|edit|unpaid|unpaidconfirm):([A-Za-z0-9_-]+)", data)
-        if not match:
-            self._send(chat_id, "❌ Noto‘g‘ri yig‘im amali.")
-            return
-        action, collection_id = match.groups()
-        collection = self.repo.get_collection(collection_id)
-        if not collection:
-            self._send(chat_id, "❌ Yig‘im topilmadi.")
-            return
-        if action == "remind":
-            result = self.reminders.send_collection(
-                collection, datetime.now(self.settings.timezone).date(), manual=True
-            )
-            self._send(chat_id, f"🔔 Eslatma yakunlandi: {result['sent']} ta yuborildi, {result['skipped']} ta o‘tkazildi.")
-        elif action == "unpaid":
-            recipients = self._unpaid_members(collection)
-            self._send(
-                chat_id,
-                f"📢 <b>TO‘LAMAGANLARGA ESLATMA</b>\n\nQabul qiluvchilar: <b>{len(recipients)} nafar</b>.\n"
-                "Cheki tasdiqlash jarayonidagi xodimlar bu ro‘yxatga kiritilmadi. Yuborishni tasdiqlaysizmi?",
-                inline([[('✅ Yuborish', f"collection:unpaidconfirm:{collection_id}"), ('❌ Bekor qilish', 'admin:reminders')]]),
-            )
-        elif action == "unpaidconfirm":
-            result = self._send_unpaid_reminders(collection)
-            self._send(chat_id, f"✅ Qo‘shimcha eslatma: {result['sent']} ta yuborildi, {result['failed']} ta xatolik.")
-        elif action == "edit":
-            self._set_admin_state(
-                self.settings.admin_id,
-                chat_id,
-                "admin_edit_collection",
-                "✏️ Yangi ma’lumotlarni kiriting:\n"
-                "<code>Nomi | nishonlanuvchi ID(lar) | summa | to‘lov muddati | eslatma sanasi</code>",
-                {"collection_id": collection_id},
-            )
-        else:
-            status = "closed" if action == "close" else "active"
-            self.repo.update_collection(collection_id, {"status": status})
-            self._send(chat_id, f"✅ Yig‘im holati: {status}.")
-
-    def _settings_callback(self, chat_id: int, telegram_id: int, data: str) -> None:
-        if data == "settings:toggle:greetings":
-            current = bool(self.repo.get_setting("birthday_greetings_enabled", False))
-            self.repo.set_setting("birthday_greetings_enabled", not current)
-        elif data == "settings:toggle:private":
-            current = bool(self.repo.get_setting("birthday_private_enabled", True))
-            self.repo.set_setting("birthday_private_enabled", not current)
-        elif data == "settings:toggle:exclude":
-            current = bool(self.repo.get_setting("exclude_celebrants", True))
-            self.repo.set_setting("exclude_celebrants", not current)
-        elif data == "settings:toggle:automation":
-            current = bool(self.repo.get_setting("automation_enabled", False))
-            self.repo.set_setting("automation_enabled", not current)
-        elif re.fullmatch(r"settings:scope:(private|group|both)", data):
-            self.repo.set_setting("notification_scope", data.rsplit(":", 1)[1])
-        elif data == "settings:reminder_text":
-            self._set_admin_state(
-                telegram_id,
-                chat_id,
-                "admin_reminder_text",
-                "✍️ Eslatma matnini kiriting. Quyidagi maydonlar ishlaydi:\n"
-                "<code>{birthday_person} {birthday_date} {amount} {deadline} {card_number} {cardholder}</code>",
-            )
-            return
-        elif data == "settings:followups":
-            self._set_admin_state(
-                telegram_id,
-                chat_id,
-                "admin_followups",
-                "⏰ Asosiy eslatmadan keyingi kunlarni vergul bilan kiriting. Masalan: <code>2,5</code>",
-            )
-            return
-        self._bot_settings(chat_id)
-
-    def _handle_callback(self, callback: dict[str, Any]) -> None:
-        callback_id = str(callback.get("id", ""))
-        try:
-            self.telegram.answer_callback(callback_id)
-        except Exception:
-            logger.warning("Callback acknowledgement failed")
-        data = str(callback.get("data", ""))
-        user = callback.get("from") or {}
-        telegram_id = int(user.get("id", 0))
-        message = callback.get("message") or {}
-        chat_id = int((message.get("chat") or {}).get("id", telegram_id))
-        if len(data) > 64 or not re.fullmatch(r"[A-Za-z0-9:_-]+", data):
-            self._send(chat_id, "❌ Noto‘g‘ri tugma ma’lumoti.")
-            return
-        member = self._member(telegram_id)
-        if data.startswith("register:"):
-            action = data.rsplit(":", 1)[1]
-            if action == "no":
-                self.repo.clear_state(telegram_id)
-                self._send(chat_id, "🌷 Ushbu bot Raqamli iqtisodiyot va axborot xavfsizligi kafedrasining ayol xodimlari tug‘ilgan kunlari uchun pul yig‘ishga mo‘ljallangan.\n\n💐 E’tiboringiz uchun tashakkur!")
-            elif action in ("yes", "edit"):
-                self.repo.set_state(telegram_id, "registration_name")
-                self._send(chat_id, "👤 Ismingiz va familiyangizni kiriting.")
-            elif action == "confirm":
-                state = self.repo.get_state(telegram_id) or {}
-                if state.get("state") != "registration_confirm":
-                    self._send(chat_id, "❌ Tasdiqlanadigan ma’lumot topilmadi. /start ni qayta yuboring.")
-                else:
-                    self._submit_registration(chat_id, telegram_id, state)
-            return
-        if data.startswith(("admin:", "member:", "payment:", "collection:", "settings:")):
-            if not self._is_admin(telegram_id):
-                self._send(chat_id, "⛔ Administrator ruxsati talab qilinadi.")
-                return
-            if data.startswith("admin:"):
-                self._admin_callback(chat_id, telegram_id, data)
-            elif data.startswith("member:"):
-                self._member_callback(chat_id, telegram_id, data)
-            elif data.startswith("payment:"):
-                self._payment_callback(chat_id, data)
-            elif data.startswith("collection:"):
-                self._collection_callback(chat_id, data)
-            else:
-                self._settings_callback(chat_id, telegram_id, data)
-            return
-        if not self._approved(member) and not self._is_admin(telegram_id):
-            self._deny_member(chat_id)
-            return
-        if data == "menu:birthdays":
-            self._birthdays(chat_id)
-        elif data == "menu:home":
-            self._welcome(chat_id, telegram_id, member)
-        elif data == "menu:payment":
-            if member:
-                self._payment(chat_id, member)
-            else:
-                self._send(chat_id, "ℹ️ Shaxsiy to‘lov holati uchun administrator xodim sifatida ham ro‘yxatda bo‘lishi kerak.")
-        elif data == "menu:history":
-            if member:
-                self._history(chat_id, member)
-            else:
-                self._send(chat_id, "ℹ️ Shaxsiy tarix uchun administrator xodim sifatida ham ro‘yxatda bo‘lishi kerak.")
-        elif data == "menu:calendar":
-            self._calendar_menu(chat_id)
-        elif data.startswith("calendar:"):
-            month = int(data.rsplit(":", 1)[1])
-            if 1 <= month <= 12:
-                self._calendar_month(chat_id, month)
-        elif data.startswith("menu:status:"):
-            if member:
-                self._status(chat_id, member, int(data.rsplit(":", 1)[1]))
-        elif data == "menu:profile":
-            if member:
-                self._profile(chat_id, member)
-        elif data.startswith("history:"):
-            if member:
-                self._history(chat_id, member, data.rsplit(":", 1)[1])
-        elif data.startswith("pay:view:"):
-            if member:
-                self._payment(chat_id, member, data.rsplit(":", 1)[1])
-        elif data.startswith("pay:receipt:"):
-            if not member:
-                self._send(chat_id, "ℹ️ Chek yuborish uchun xodim sifatida ro‘yxatdan o‘ting.")
-                return
-            collection_id = data.rsplit(":", 1)[1]
-            collection = self.repo.get_collection(collection_id)
-            if not collection or collection.get("status") != "active":
-                self._send(chat_id, "❌ Yig‘im topilmadi.")
-                return
-            self._receipt_selection(chat_id, member, collection)
-        elif data.startswith("pay:scope:"):
-            if not member:
-                self._deny_member(chat_id)
-                return
-            _, _, collection_id, selected_id = data.split(":", 3)
-            collection = self.repo.get_collection(collection_id)
-            if not collection or collection.get("status") != "active":
-                self._send(chat_id, "❌ Yig‘im topilmadi yoki faol emas.")
-                return
-            entries = self._collection_entries(collection)
-            statuses, _, _, _ = self._payment_breakdown(member, collection)
-            eligible = [row for row in entries if statuses.get(str(row["id"])) not in ("approved", "exempt")]
-            selected = eligible if selected_id == "all" else [row for row in eligible if str(row["id"]) == selected_id]
-            if entries and not selected:
-                self._send(chat_id, "✅ Tanlangan to‘lov avval tasdiqlangan yoki topilmadi.")
-                return
-            birthday_ids = [row["id"] for row in selected]
-            unit = integer_amount(collection.get("unit_amount"), DEFAULT_UNIT_AMOUNT)
-            amount = unit * len(selected) if entries else self.reminders.personal_amount(collection, member)
-            scope = "collection" if selected_id == "all" else "birthday"
-            self.repo.set_state(
-                telegram_id,
-                "payment_receipt_confirm",
-                {"collection_id": collection_id, "birthday_ids": birthday_ids, "amount": amount, "payment_scope": scope},
-            )
-            self._send(
-                chat_id,
-                f"💰 To‘lov miqdori: <b>{money(amount)} so‘m</b>\n\nSummani tasdiqlaysizmi?",
-                inline([[('✅ Tasdiqlash', f"pay:confirm:{collection_id}:{selected_id}")], [('⬅️ Orqaga', f"pay:receipt:{collection_id}")]]),
-            )
-        elif data.startswith("pay:confirm:"):
-            state = self.repo.get_state(telegram_id) or {}
-            parts = data.split(":", 3)
-            state_data = state.get("data") or {}
-            if state.get("state") != "payment_receipt_confirm" or str(state_data.get("collection_id")) != parts[2]:
-                self._send(chat_id, "❌ To‘lov tanlovi eskirgan. Qayta tanlang.")
-                return
-            self.repo.set_state(telegram_id, "payment_receipt", state_data)
-            self._send(chat_id, "📎 To‘lov chekini rasm yoki PDF hujjat ko‘rinishida yuboring.")
-
-    def _finish_registration(self, chat_id: int, telegram_id: int, state: dict[str, Any], text: str) -> None:
-        birthday = valid_birthday_input(text)
+    def _registration_birthday(self, chat_id: int, telegram_id: int, state: dict[str, Any], text: str) -> None:
+        birthday = valid_birthday_input(text, self.today())
         if not birthday:
-            self._send(chat_id, "❌ Sana noto‘g‘ri. DD.MM.YYYY formatida qayta kiriting.")
+            self.send(
+                chat_id,
+                "❌ Sana noto‘g‘ri kiritildi. Iltimos, kun, oy va yilni DD.MM.YYYY formatida qayta kiriting.\n\nMasalan: 15.05.1995",
+            )
             return
         full_name = str((state.get("data") or {}).get("full_name", "")).strip()
         self.repo.set_state(telegram_id, "registration_confirm", {"full_name": full_name, "birthday": birthday.isoformat()})
-        self._send(
+        self.send(
             chat_id,
             "🌸 <b>Ma’lumotlaringizni tekshiring!</b>\n\n"
             f"👤 Ism-familiya: {html.escape(full_name)}\n\n"
@@ -970,267 +231,586 @@ class BotService:
             inline([[("✅ Tasdiqlash", "register:confirm"), ("✏️ Tahrirlash", "register:edit")]]),
         )
 
-    def _submit_registration(self, chat_id: int, telegram_id: int, state: dict[str, Any]) -> None:
+    def submit_registration(self, chat_id: int, telegram_id: int, state: dict[str, Any]) -> None:
         values = state.get("data") or {}
         full_name = str(values.get("full_name", "")).strip()
         birthday = parse_date(values.get("birthday"))
         if not full_name or not birthday:
             self.repo.clear_state(telegram_id)
-            self._send(chat_id, "❌ Ma’lumotlar to‘liq emas. /start ni qayta yuboring.")
+            self.send(chat_id, "❌ Ma’lumotlar to‘liq emas. /start ni qayta yuboring.")
             return
-        existing = self._member(telegram_id)
-        if existing and existing.get("approval_status") == "pending":
+        admin = self.is_admin(telegram_id)
+        existing = self.member_by_telegram(telegram_id)
+        record = {
+            "full_name": full_name,
+            "birthday": birthday.isoformat(),
+            "requested_at": datetime.now(self.settings.timezone).isoformat(),
+        }
+        if admin:
+            # The administrator is a participant too: approved automatically, never duplicated.
+            record.update({"is_active": True, "approval_status": "approved", "is_admin": True})
+            if existing:
+                member = self.repo.update_member(existing["id"], record) or {**existing, **record}
+            else:
+                member, _ = self.repo.request_registration(telegram_id, full_name, birthday.isoformat())
+                member = self.repo.update_member(member["id"], record) or {**member, **record}
+            self.repo.sync_member_birthday(member)
             self.repo.clear_state(telegram_id)
-            self._send(chat_id, "⏳ So‘rovingiz avval yuborilgan va administrator tasdig‘ini kutmoqda.")
+            stats = self.admin.registration_stats()
+            self.send(
+                chat_id,
+                "✅ Ma’lumotlaringiz muvaffaqiyatli qabul qilindi!\n\n"
+                "👑 Siz administrator sifatida avtomatik tasdiqlandingiz va ishtirokchilar ro‘yxatiga qo‘shildingiz.\n\n"
+                f"✅ Tasdiqlanganlar: {stats['approved']}/{stats['planned']}",
+                main_menu(True),
+            )
             return
-        if existing and existing.get("approval_status") == "rejected":
-            member = self.repo.update_member(existing["id"], {"full_name": full_name, "birthday": birthday.isoformat(), "is_active": False, "approval_status": "pending", "requested_at": datetime.now().isoformat()}) or existing
-            match_status = "linked"
+        if existing:
+            record.update({"is_active": False, "approval_status": "pending"})
+            member = self.repo.update_member(existing["id"], record) or {**existing, **record}
+            match_status = "updated"
         else:
             member, match_status = self.repo.request_registration(telegram_id, full_name, birthday.isoformat())
         self.repo.clear_state(telegram_id)
-        self._send(chat_id, "✅ Ma’lumotlaringiz qabul qilindi.\n\n⏳ Administrator tasdig‘ini kuting.\n\n💐 Tashakkur!")
-        self._send(
-            self.settings.admin_id,
-            "🔔 <b>YANGI ISHTIROKCHI</b>\n\n"
-            f"👤 Ism-familiya: {html.escape(full_name)}\n\n"
-            f"🎂 Tug‘ilgan sana: {birthday:%d.%m.%Y}\n\n"
-            "🎁 Tug‘ilgan kun uchun pul yig‘ishda ishtiroki: Ha\n\n"
-            f"Jadval bilan bog‘lanish: {'aniq moslik' if match_status == 'linked' else 'qo‘lda tekshirish kerak'}",
-            inline([[("✅ Tasdiqlash", f"member:approve:{member['id']}"), ("❌ Rad etish", f"member:reject:{member['id']}")]]),
+        if self.mode() == MODE_ACTIVE:
+            self.send(chat_id, "✅ Ma’lumotlaringiz muvaffaqiyatli qabul qilindi!\n\n⏳ Administrator tasdig‘i kutilmoqda.\n\n💐 Tashakkur!")
+        else:
+            self.send(chat_id, "✅ Ma’lumotlaringiz muvaffaqiyatli qabul qilindi!\n\n" + REGISTRATION_IN_PROGRESS)
+        self.admin.notify_new_participant(member, birthday, match_status)
+
+    _submit_registration = submit_registration
+
+    def access_denied(self, chat_id: int, member: dict[str, Any] | None) -> None:
+        if member_approved(member):
+            self.send(chat_id, APPROVED_WAITING)
+        elif member and member.get("approval_status") == "pending":
+            self.send(chat_id, PENDING_WAITING)
+        elif self.mode() != MODE_ACTIVE:
+            self.send(chat_id, "🌷 Hozirda ro‘yxatdan o‘tish jarayoni davom etmoqda.\n\nHozircha faqat /start buyrug‘i ishlaydi.")
+        else:
+            self.send(chat_id, "🔒 Bu bo‘lim faqat tasdiqlangan ishtirokchilar uchun ochiq.\nRo‘yxatdan o‘tish uchun /start buyrug‘ini yuboring.")
+
+    # ------------------------------------------------------------------
+    # birthdays & calendar
+    # ------------------------------------------------------------------
+    def birthdays(self, chat_id: int) -> None:
+        today = self.today()
+        ledger = self.ledger()
+        entries = ledger.active_entries()
+        month_name = MONTHS[today.month - 1]
+        lines = [f"🎂 <b>{month_name.upper()} OYIDAGI TUG‘ILGAN KUNLAR</b> 🎂"]
+        stub = {"id": "__viewer__"}
+        total = 0
+        for period in (1, 2):
+            view = ledger.period_view(stub, today.year, today.month, period)
+            lines.append(f"\n🌷 <b>{PERIOD_NAMES[period]} davr</b> ({view['start']}–{view['end']}-{month_name.lower()})")
+            if not view["items"]:
+                lines.append("➖ Tug‘ilgan kun mavjud emas")
+                continue
+            lines.append("💐 Tug‘ilgan kun egalari:")
+            lines.extend(f"🎂 {day_month(row['birth_day'], row['birth_month'])} — {html.escape(str(row['full_name']))}" for row, _, _ in view["items"])
+            amount = view["unit"] * len(view["items"])
+            total += amount
+            lines.append(f"🎁 Soni: <b>{len(view['items'])} ta</b>")
+            lines.append(f"💰 To‘lov miqdori: <b>{money(amount)} so‘m</b>")
+            lines.append(f"🔔 Eslatma sanasi: {view['reminder_date']:%d.%m.%Y}")
+        lines.append(f"\n💵 Oylik jami: <b>{money(total)} so‘m</b>")
+        upcoming = sorted(
+            ((next_occurrence(int(row["birth_day"]), int(row["birth_month"]), today), row) for row in entries),
+            key=lambda item: (item[0], str(item[1].get("full_name", ""))),
+        )
+        if upcoming:
+            when, _ = upcoming[0]
+            names = [row for occurrence, row in upcoming if occurrence == when]
+            days = (when - today).days
+            left = "🎉 bugun!" if days == 0 else f"{days} kun qoldi"
+            people = ", ".join(html.escape(str(row["full_name"])) for row in names)
+            lines.append(f"\n⏳ <b>Eng yaqin tug‘ilgan kun:</b> {day_month(when.day, when.month)} — {people} ({left})")
+        else:
+            lines.append("\nℹ️ Tug‘ilgan kunlar jadvali hali shakllanmagan.")
+        self.send(chat_id, "\n".join(lines), inline(navigation()))
+
+    _birthdays = birthdays
+
+    def calendar_menu(self, chat_id: int) -> None:
+        counts = {month: 0 for month in range(1, 13)}
+        for row in self.repo.list_birthday_entries():
+            month = int(row.get("birth_month") or 0)
+            if month in counts:
+                counts[month] += 1
+        buttons = [(f"{MONTH_ICONS[index]} {MONTHS[index]} · {counts[index + 1]} ta", f"calendar:{index + 1}") for index in range(12)]
+        rows = [buttons[index:index + 2] for index in range(0, 12, 2)]
+        rows.extend(navigation())
+        self.send(chat_id, f"📅 <b>TUG‘ILGAN KUNLAR RO‘YXATI</b>\n\n🎂 Jami: {sum(counts.values())} ta\n\nOyni tanlang:", inline(rows))
+
+    _calendar_menu = calendar_menu
+
+    def calendar_month(self, chat_id: int, month: int) -> None:
+        entries = sorted(
+            [row for row in self.repo.list_birthday_entries() if int(row.get("birth_month") or 0) == month],
+            key=lambda row: (int(row.get("birth_day") or 0), str(row.get("full_name") or "")),
+        )
+        lines = [f"{MONTH_ICONS[month - 1]} <b>{MONTHS[month - 1].upper()}</b>"]
+        if not entries:
+            lines.append("\n🌸 Ushbu oyda tug‘ilgan kunlar mavjud emas!")
+        else:
+            lines.append(f"\n🎁 Tug‘ilgan kunlar: {len(entries)} ta\n")
+            lines.extend(
+                f"🎂 {index}. {html.escape(str(row['full_name']))} ({day_month(row['birth_day'], month)})"
+                for index, row in enumerate(entries, 1)
+            )
+        self.send(chat_id, "\n".join(lines), inline(navigation("menu:calendar")))
+
+    _calendar_month = calendar_month
+
+    def profile(self, chat_id: int, telegram_id: int, member: dict[str, Any] | None) -> None:
+        if not member:
+            self.send(chat_id, "ℹ️ Siz hali ishtirokchi sifatida ro‘yxatdan o‘tmagansiz. /start orqali ro‘yxatdan o‘ting.", inline(navigation()))
+            return
+        birthday = parse_date(member.get("birthday"))
+        role = "👑 Administrator va ishtirokchi" if self.is_admin(telegram_id) else "🌸 Ishtirokchi"
+        status = "✅ Faol" if member_approved(member) else "⏳ Tasdiqlash kutilmoqda"
+        self.send(
+            chat_id,
+            "👤 <b>MENING MA’LUMOTLARIM</b>\n\n"
+            f"👤 Ism-familiya: {html.escape(str(member.get('full_name', '—')))}\n"
+            f"🎂 Tug‘ilgan sana: {birthday.strftime('%d.%m.%Y') if birthday else '—'}\n"
+            f"🏷 Maqom: {role}\n"
+            f"📌 Holati: {status}\n\n"
+            "✏️ Ma’lumotni o‘zgartirish uchun administratorga murojaat qiling.",
+            inline(navigation()),
         )
 
-    def _handle_receipt(self, chat_id: int, message: dict[str, Any], member: dict[str, Any], state: dict[str, Any]) -> None:
+    # ------------------------------------------------------------------
+    # personal payment status
+    # ------------------------------------------------------------------
+    def status_text(self, member: dict[str, Any], year: int, month: int, ledger: Ledger, title: str = "MENING TO‘LOVLARIM") -> tuple[str, dict[str, Any]]:
+        view = ledger.month_view(member, year, month)
+        month_name = MONTHS[month - 1]
+        lines = [
+            f"💳 <b>{title}</b>\n",
+            f"👤 {html.escape(str(member.get('full_name', '—')))}",
+            f"📅 {month_name}, {year}-yil\n",
+        ]
+        for period in view["periods"]:
+            number = period["period"]
+            if period["status"] == "none":
+                continue
+            else:
+                if period["legacy"]:
+                    names = ", ".join(html.escape(str(row.get("full_name"))) for row, _, _ in period["items"]) or "—"
+                    lines.append(f"{STATUS_ICONS[period['status']]} {names}")
+                    lines.append(f"{money(period['expected'])} so‘m — {STATUS_NAMES[period['status']]}.")
+                else:
+                    for row, item_status, amount in period["items"]:
+                        lines.append(f"{STATUS_ICONS[item_status]} {day_month(row['birth_day'], row['birth_month'])} — {html.escape(str(row['full_name']))}")
+                        lines.append(f"{money(amount)} so‘m — {STATUS_NAMES[item_status]}.")
+                if not period["started"] and period["status"] != "exempt":
+                    lines.append(f"🕒 Yig‘im {period['reminder_date']:%d.%m.%Y} da boshlanadi.")
+            lines.append("")
+        lines.append(SEPARATOR)
+        lines.extend(
+            [
+                f"💰 Jami: <b>{money(view['total'])} so‘m</b>",
+                f"✅ To‘langan: {money(view['approved'])} so‘m",
+                f"⏳ Tasdiqlanishi kutilmoqda: {money(view['pending'])} so‘m",
+                f"❌ Qolgan: <b>{money(view['due'])} so‘m</b>",
+            ]
+        )
+        if view["future"]:
+            lines.append(f"🕒 Rejalashtirilgan (hali boshlanmagan): {money(view['future'])} so‘m")
+        return "\n".join(lines), view
+
+    def status(self, chat_id: int, member: dict[str, Any] | None, offset: int = 0) -> None:
+        if not member:
+            self.send(chat_id, "ℹ️ Shaxsiy to‘lov holati uchun avval ishtirokchi sifatida ro‘yxatdan o‘ting (/start).", inline(navigation()))
+            return
+        offset = max(-24, min(24, offset))
+        today = self.today()
+        year, month = shift_month(today.year, today.month, offset)
+        text, view = self.status_text(member, year, month, self.ledger())
+        rows: list[list[tuple[str, str]]] = []
+        for period in view["periods"]:
+            collection = period["collection"]
+            if collection and collection.get("status") == "active" and period["due"] > 0:
+                rows.append([(f"📎 Chek yuborish — {PERIOD_NAMES[period['period']].lower()} yig‘im", f"pay:receipt:{collection['id']}")])
+        rows.append([("🔄 Yangilash", f"menu:status:{offset}")])
+        rows.append([("◀️ Oldingi oy", f"menu:status:{offset - 1}"), ("▶️ Keyingi oy", f"menu:status:{offset + 1}")])
+        rows.append([("🏠 Asosiy menyu", "menu:home")])
+        self.send(chat_id, text, inline(rows))
+
+    _status = status
+
+    # ------------------------------------------------------------------
+    # payments overview & history
+    # ------------------------------------------------------------------
+    def payment(self, chat_id: int, member: dict[str, Any] | None, collection_id: Any = None) -> None:
+        if not member:
+            self.send(chat_id, "ℹ️ To‘lovlar uchun avval ishtirokchi sifatida ro‘yxatdan o‘ting (/start).", inline(navigation()))
+            return
+        collections = [row for row in self.repo.list_collections("active") if not row.get("test_mode")]
+        if collection_id is not None:
+            collections = [row for row in collections if str(row.get("id")) == str(collection_id)]
+        card = self.reminders.card()
+        if not collections:
+            self.send(
+                chat_id,
+                "💳 <b>TO‘LOVLAR</b>\n\n🌷 Hozirda faol yig‘im mavjud emas.\n\n"
+                "🔔 To‘lov eslatmalari har oyning 15 va 28-sanalarida yuboriladi.",
+                inline([[("📊 Mening to‘lov holatim", "menu:status:0")], *navigation()]),
+            )
+            return
+        ledger = self.ledger()
+        for collection in collections:
+            view = ledger.breakdown(member, collection)
+            names = ", ".join(html.escape(str(row.get("full_name") or "—")) for row, _, _ in view["items"]) or "—"
+            text = (
+                f"💳 <b>{html.escape(str(collection.get('title', 'Yig‘im')))}</b>\n\n"
+                f"💐 Tug‘ilgan kun egalari: {names}\n"
+                f"💰 Sizning to‘lovingiz: <b>{money(view['expected'])} so‘m</b>\n"
+                f"✅ To‘langan: {money(view['approved'])} so‘m\n"
+                f"⏳ Tasdiqlash kutilmoqda: {money(view['pending'])} so‘m\n"
+                f"📅 To‘lov muddati: {format_date(collection.get('deadline'))}\n"
+                f"💳 Karta: <code>{html.escape(str(card.get('number', '—')))}</code>\n"
+                f"👤 Karta egasi: {html.escape(str(card.get('holder', '—')))}\n"
+                f"📌 Holat: {status_label(view['status'])}\n\n"
+                "❗️ To‘lovlar faqat karta orqali qabul qilinadi!"
+            )
+            keyboard = self.reminders.keyboard(collection)
+            keyboard["inline_keyboard"].append([{"text": "🏠 Asosiy menyu", "callback_data": "menu:home"}])
+            self.send(chat_id, text, keyboard)
+
+    _payment = payment
+
+    def history(self, chat_id: int, member: dict[str, Any] | None, year: int | None = None) -> None:
+        if not member:
+            self.send(chat_id, "ℹ️ To‘lovlar tarixi uchun avval ishtirokchi sifatida ro‘yxatdan o‘ting (/start).", inline(navigation()))
+            return
+        today = self.today()
+        years = {2026, 2027, today.year}
+        for collection in self.repo.list_collections():
+            try:
+                years.add(int(collection.get("collection_year")))
+            except (TypeError, ValueError):
+                pass
+        years.update(range(2026, max(years) + 2))
+        if year is None:
+            rows = [[(f"{item}-yil", f"history:year:{item}")] for item in sorted(years)]
+            rows.extend(navigation())
+            self.send(
+                chat_id,
+                "📊 <b>TO‘LOVLAR TARIXI</b>\n\nYilni tanlang:",
+                inline(rows),
+            )
+            return
+        rows = [
+            [(f"{MONTH_ICONS[index]} {MONTHS[index]}", f"history:month:{year}:{index + 1}")]
+            for index in range(12)
+        ]
+        rows.extend(navigation("menu:history"))
+        self.send(chat_id, f"📊 <b>TO‘LOVLAR TARIXI — {year}-YIL</b>\n\nOyni tanlang:", inline(rows))
+
+    _history = history
+
+    def history_month(self, chat_id: int, member: dict[str, Any], year: int, month: int) -> None:
+        if not 2000 <= year <= 2100 or not 1 <= month <= 12:
+            self.send(chat_id, "❌ Sana noto‘g‘ri.", inline(navigation("menu:history")))
+            return
+        ledger = self.ledger()
+        ledger.preload_year(year)
+        view = ledger.month_view(member, year, month)
+        lines = [
+            "📊 <b>TO‘LOVLAR TARIXI</b>\n",
+            f"👤 {html.escape(str(member.get('full_name', '—')))}",
+            f"📅 {MONTHS[month - 1]}, {year}-yil\n",
+        ]
+        shown = 0
+        legacy_approved = 0
+        for period in view["periods"]:
+            for row, item_status, amount in period["items"]:
+                shown += 1
+                lines.append(
+                    f"🎂 {html.escape(str(row.get('full_name', '—')))} "
+                    f"({day_month(row.get('birth_day') or 1, month)})\n"
+                    f"{STATUS_ICONS[item_status]} {STATUS_NAMES[item_status]} — {money(amount)} so‘m\n"
+                )
+        for payment in self.repo.list_payments(member_id=member["id"], status="approved"):
+            paid_at = parse_date(payment.get("paid_at"))
+            collection = self.repo.get_collection(payment.get("collection_id")) or {}
+            if paid_at and (paid_at.year, paid_at.month) == (year, month) and not collection.get("collection_year"):
+                shown += 1
+                amount = integer_amount(payment.get("amount"))
+                legacy_approved += amount
+                lines.append(
+                    f"🎂 {html.escape(str(collection.get('title', 'Qo‘lda kiritilgan to‘lov')))}\n"
+                    f"✅ To‘langan — {money(amount)} so‘m\n"
+                )
+        if not shown:
+            lines.append("Ushbu oy uchun to‘lov ma’lumoti mavjud emas.\n")
+        lines.extend(
+            [
+                SEPARATOR,
+                f"💰 Jami: {money(view['total'] + legacy_approved)} so‘m",
+                f"✅ To‘langan: {money(view['approved'] + legacy_approved)} so‘m",
+                f"❌ To‘lanmagan: {money(view['due'])} so‘m",
+            ]
+        )
+        self.send(chat_id, "\n".join(lines), inline(navigation(f"history:year:{year}")))
+
+    def card_info(self, chat_id: int) -> None:
+        card = self.reminders.card()
+        number = str(card.get("number") or "5614688706098539")
+        digits = re.sub(r"\D", "", number)
+        formatted = " ".join(digits[index:index + 4] for index in range(0, len(digits), 4))
+        amount = self.ledger().unit_amount()
+        keyboard = {
+            "inline_keyboard": [
+                [{"text": "📋 Karta raqamini nusxalash", "copy_text": {"text": digits}}],
+                [{"text": "🔙 Orqaga", "callback_data": "menu:home"}],
+            ]
+        }
+        self.send(
+            chat_id,
+            "💳 <b>TO‘LOV UCHUN KARTA</b>\n\n"
+            f"<code>{formatted}</code>\n\n"
+            f"💸 Har bir tug‘ilgan kun uchun: <b>{money(amount)} so‘m</b>\n\n"
+            "❗️ To‘lovlar faqat karta orqali qabul qilinadi!",
+            keyboard,
+        )
+
+    def _legacy_approved(self, member: dict[str, Any], year: int) -> int:
+        total = 0
+        for payment in self.repo.list_payments(member_id=member["id"], status="approved"):
+            if not str(payment.get("paid_at") or "").startswith(str(year)):
+                continue
+            collection = self.repo.get_collection(payment.get("collection_id")) or {}
+            if not collection.get("collection_year"):
+                total += integer_amount(payment.get("amount"))
+        return total
+
+    # ------------------------------------------------------------------
+    # receipts
+    # ------------------------------------------------------------------
+    def _active_collection(self, chat_id: int, collection_id: str) -> dict[str, Any] | None:
+        collection = self.repo.get_collection(collection_id)
+        if not collection or collection.get("status") != "active" or collection.get("test_mode"):
+            self.send(chat_id, "❌ Yig‘im topilmadi yoki faol emas.", inline(navigation("menu:payment")))
+            return None
+        return collection
+
+    def receipt_selection(self, chat_id: int, telegram_id: int, member: dict[str, Any], collection: dict[str, Any], selected: list[str] | None = None) -> None:
+        view = self.ledger().breakdown(member, collection)
+        if view["legacy"]:
+            amount = max(0, view["expected"] - view["approved"] - view["pending"])
+            if amount <= 0:
+                self.send(chat_id, f"{status_label(view['status'])}\n\nUshbu yig‘im bo‘yicha yangi chek talab qilinmaydi.", inline(navigation("menu:payment")))
+                return
+            self.repo.set_state(telegram_id, "payment_receipt_confirm", {"collection_id": collection["id"], "birthday_ids": [], "amount": amount, "payment_scope": "collection"})
+            self.send(
+                chat_id,
+                f"💰 To‘lov miqdori: <b>{money(amount)} so‘m</b>\n\nSummani tasdiqlaysizmi?",
+                inline([[("✅ Tasdiqlash", f"pay:confirm:{collection['id']}:all")], [("⬅️ Orqaga", "menu:payment")]]),
+            )
+            return
+        eligible = [row for row, status, _ in view["items"] if status in ("unpaid", "rejected")]
+        if not eligible:
+            pending = any(status == "pending" for _, status, _ in view["items"])
+            text = "⏳ Chekingiz tasdiqlash jarayonida." if pending else "✅ Ushbu yig‘imdagi barcha to‘lovlaringiz tasdiqlangan."
+            self.send(chat_id, text, inline(navigation("menu:status:0")))
+            return
+        eligible_ids = [str(row["id"]) for row in eligible]
+        chosen = [value for value in (selected or []) if value in eligible_ids]
+        self.repo.set_state(telegram_id, "payment_select", {"collection_id": collection["id"], "selected": chosen})
+        unit = view["unit"]
+        rows = [[(f"✅ Barchasi — {money(unit * len(eligible))} so‘m", f"pay:scope:{collection['id']}:all")]]
+        for row in eligible:
+            mark = "☑️" if str(row["id"]) in chosen else "⬜"
+            rows.append([(f"{mark} {day_month(row['birth_day'], row['birth_month'])} — {str(row['full_name'])[:26]}", f"pay:tog:{collection['id']}:{row['id']}")])
+        if chosen:
+            rows.append([(f"➡️ Davom etish — {money(unit * len(chosen))} so‘m", f"pay:next:{collection['id']}")])
+        rows.extend(navigation("menu:status:0"))
+        self.send(
+            chat_id,
+            "📎 <b>CHEK YUBORISH</b>\n\n"
+            f"📅 Yig‘im: {html.escape(str(collection.get('title', '—')))}\n\n"
+            "Barcha tug‘ilgan kunlar uchun birgalikda to‘lovni yoki bitta/bir nechta tug‘ilgan kunni tanlang:",
+            inline(rows),
+        )
+
+    _receipt_selection = receipt_selection
+
+    def _confirm_amount(self, chat_id: int, telegram_id: int, member: dict[str, Any], collection: dict[str, Any], selected_ids: list[str], scope: str) -> None:
+        view = self.ledger().breakdown(member, collection)
+        eligible = {str(row["id"]): row for row, status, _ in view["items"] if status in ("unpaid", "rejected")}
+        chosen = [value for value in selected_ids if value in eligible]
+        if not chosen:
+            self.send(chat_id, "✅ Tanlangan to‘lov avval tasdiqlangan, tasdiqlash jarayonida yoki topilmadi.", inline(navigation("menu:status:0")))
+            return
+        amount = view["unit"] * len(chosen)
+        self.repo.set_state(
+            telegram_id,
+            "payment_receipt_confirm",
+            {"collection_id": collection["id"], "birthday_ids": chosen, "amount": amount, "payment_scope": scope},
+        )
+        names = "\n".join(
+            f"🎂 {day_month(eligible[value]['birth_day'], eligible[value]['birth_month'])} — {html.escape(str(eligible[value]['full_name']))}"
+            for value in chosen
+        )
+        self.send(
+            chat_id,
+            f"🧾 <b>TO‘LOVNI TASDIQLASH</b>\n\n{names}\n\n💰 To‘lov summasi: <b>{money(amount)} so‘m</b>\n\nSummani tasdiqlaysizmi?",
+            inline([[("✅ Tasdiqlash", f"pay:confirm:{collection['id']}:sel")], [("⬅️ Orqaga", f"pay:receipt:{collection['id']}")]]),
+        )
+
+    def handle_receipt(self, chat_id: int, message: dict[str, Any], member: dict[str, Any], state: dict[str, Any]) -> None:
+        telegram_id = int(message["from"]["id"])
         photos = message.get("photo") or []
         document = message.get("document") or {}
         mime_type = str(document.get("mime_type") or "")
-        if document and mime_type not in ("application/pdf", "image/jpeg", "image/png", "image/webp"):
-            self._send(chat_id, "❌ Chek faqat rasm yoki PDF formatida qabul qilinadi.")
+        if document and mime_type not in ("application/pdf", "image/jpeg", "image/png", "image/webp", "image/heic"):
+            self.send(chat_id, "❌ Chek faqat rasm yoki PDF formatida qabul qilinadi.")
             return
         file_id = photos[-1].get("file_id") if photos else document.get("file_id")
         if not file_id:
-            self._send(chat_id, "❌ Iltimos, chekni rasm yoki hujjat sifatida yuboring.")
-            return
-        collection_id = (state.get("data") or {}).get("collection_id")
-        collection = self.repo.get_collection(collection_id)
-        if not collection or collection.get("status") != "active":
-            self.repo.clear_state(int(message["from"]["id"]))
-            self._send(chat_id, "❌ Ushbu yig‘im faol emas.")
+            self.send(chat_id, "📎 Iltimos, to‘lov chekini rasm yoki PDF hujjat ko‘rinishida yuboring.\n\nBekor qilish: /start")
             return
         state_data = state.get("data") or {}
-        amount = integer_amount(state_data.get("amount"), self.reminders.personal_amount(collection, member))
-        birthday_ids = state_data.get("birthday_ids") or []
-        payment_scope = str(state_data.get("payment_scope") or "collection")
+        collection = self.repo.get_collection(state_data.get("collection_id"))
+        if not collection or collection.get("status") != "active":
+            self.repo.clear_state(telegram_id)
+            self.send(chat_id, "❌ Ushbu yig‘im faol emas.")
+            return
+        ledger = self.ledger()
+        view = ledger.breakdown(member, collection)
+        birthday_ids = [str(value) for value in (state_data.get("birthday_ids") or [])]
+        if view["legacy"]:
+            amount = integer_amount(state_data.get("amount"), 0)
+        else:
+            payable = {str(row["id"]) for row, status, _ in view["items"] if status in ("unpaid", "rejected")}
+            birthday_ids = [value for value in birthday_ids if value in payable]
+            if not birthday_ids:
+                self.repo.clear_state(telegram_id)
+                self.send(chat_id, "✅ Tanlangan tug‘ilgan kunlar uchun to‘lov allaqachon yuborilgan yoki tasdiqlangan.")
+                return
+            amount = view["unit"] * len(birthday_ids)
         payment = self.repo.save_receipt(
             member["id"],
-            collection_id,
+            collection["id"],
             amount,
             file_id,
             birthday_ids=birthday_ids,
-            payment_scope=payment_scope,
+            payment_scope=str(state_data.get("payment_scope") or "collection"),
         )
-        self.repo.clear_state(int(message["from"]["id"]))
-        self._send(chat_id, "✅ To‘lov chekingiz qabul qilindi!\n\n⏳ Administrator tasdig‘i kutilmoqda.")
-        self.telegram.copy_message(self.settings.admin_id, chat_id, int(message["message_id"]))
-        selected_names = []
-        for birthday_id in birthday_ids:
-            entry = self.repo.get_birthday_entry(birthday_id)
-            if entry:
-                selected_names.append(str(entry.get("full_name") or "—"))
-        self._send(
-            self.settings.admin_id,
-            "🔔 <b>YANGI TO‘LOV</b>\n\n"
-            f"👤 Xodim: {html.escape(str(member.get('full_name', '—')))}\n"
-            f"🎂 Yig‘im: {html.escape(str(collection.get('title', '—')))}\n"
-            f"💐 Qamrov: {html.escape(', '.join(selected_names) or 'Butun yig‘im')}\n"
-            f"💰 Summa: {money(amount)} so‘m\n\n"
-            "📎 To‘lov cheki yuqorida biriktirilgan.",
-            inline([[("✅ Tasdiqlash", f"payment:approve:{payment['id']}"), ("❌ Rad etish", f"payment:reject:{payment['id']}")]]),
-        )
-
-    def _handle_schedule_file(self, chat_id: int, telegram_id: int, message: dict[str, Any]) -> None:
-        document = message.get("document") or {}
-        file_name = str(document.get("file_name") or "").strip()
-        if not file_name.lower().endswith(".xlsx") or not document.get("file_id"):
-            self._send(chat_id, "❌ Iltimos, jadvalni .xlsx formatida yuboring.")
-            return
-        try:
-            content = self.telegram.download_file(str(document["file_id"]))
-            rows = parse_schedule_xlsx(content)
-        except (TelegramError, ScheduleImportError) as exc:
-            self._send(chat_id, f"❌ {html.escape(str(exc))}")
-            return
-        self.repo.set_state(telegram_id, "admin_import_confirm", {"file_name": file_name, "rows": rows})
-        preview = []
-        for row in rows[:12]:
-            year = f".{row['birth_year']}" if row.get("birth_year") else ""
-            preview.append(f"• {html.escape(str(row['full_name']))} — {row['birth_day']:02d}.{row['birth_month']:02d}{year}")
-        more = f"\n… va yana {len(rows) - 12} ta" if len(rows) > 12 else ""
-        self._send(chat_id, f"👁 <b>IMPORTNI OLDINDAN KO‘RISH</b>\n\nJami: {len(rows)} ta xodim\n\n" + "\n".join(preview) + more, inline([[("✅ Importni tasdiqlash", "admin:import_confirm"), ("❌ Bekor qilish", "admin:panel")]]))
-
-    def _handle_admin_state(self, chat_id: int, telegram_id: int, state: dict[str, Any], text: str) -> None:
-        name = state.get("state")
-        try:
-            if name == "admin_payment_rejection_reason":
-                reason = text.strip()
-                if not 3 <= len(reason) <= 500:
-                    raise ValueError
-                payment_id = (state.get("data") or {}).get("payment_id")
-                payment = self.repo.update_payment(payment_id, "rejected", reason)
-                if not payment:
-                    raise ValueError
-                member = self.repo.get_member(payment.get("member_id")) or {}
-                collection = self.repo.get_collection(payment.get("collection_id")) or {}
-                if member.get("telegram_id"):
-                    self._send(
-                        int(member["telegram_id"]),
-                        "⚠️ To‘lov chekingiz rad etildi.\n\n"
-                        f"📅 Yig‘im: {html.escape(str(collection.get('title', '—')))}\n"
-                        f"📝 Sabab: {html.escape(reason)}\n\n"
-                        "Iltimos, chekni tuzatib qayta yuboring.",
-                        inline([[('📎 Qayta chek yuborish', f"pay:receipt:{payment['collection_id']}")]]),
-                    )
-                reply = "✅ Chek rad etildi va sabab xodimga yuborildi."
-            elif name == "admin_schedule":
-                days = [int(value.strip()) for value in text.split(",")]
-                if len(days) != 2 or len(set(days)) != 2 or any(day < 1 or day > 31 for day in days):
-                    raise ValueError
-                self.repo.set_setting("monthly_collection_days", sorted(days))
-                reply = f"✅ Yig‘im kunlari: {min(days)} va {max(days)}."
-            elif name == "admin_amount":
-                amount = integer_amount(text.replace(" ", ""), -1)
-                if amount <= 0:
-                    raise ValueError
-                self.repo.set_setting("default_amount", amount)
-                reply = f"✅ Standart to‘lov miqdori: {money(amount)} so‘m."
-            elif name == "admin_card":
-                number, holder = [value.strip() for value in text.split("|", 1)]
-                normalized = re.sub(r"[ -]", "", number)
-                if not normalized.isdigit() or not 12 <= len(normalized) <= 19 or len(holder) < 3:
-                    raise ValueError
-                self.repo.set_setting("payment_card", {"number": number, "holder": holder})
-                reply = "✅ Karta ma’lumotlari saqlandi."
-            elif name == "admin_group":
-                group_id = int(text.strip())
-                if group_id >= 0:
-                    raise ValueError
-                self.repo.set_setting("group_chat_id", group_id)
-                reply = "✅ Telegram guruhi saqlandi."
-            elif name == "admin_birthday":
-                birthday = valid_birthday_input(text)
-                if not birthday:
-                    raise ValueError
-                self.repo.update_member((state.get("data") or {})["member_id"], {"birthday": birthday.isoformat()})
-                reply = "✅ Tug‘ilgan sana yangilandi."
-            elif name == "admin_member_edit":
-                parts = [value.strip() for value in text.split("|")]
-                if len(parts) != 3 or len(parts[0]) < 3:
-                    raise ValueError
-                birthday = valid_birthday_input(parts[1])
-                telegram_value = int(parts[2])
-                if not birthday:
-                    raise ValueError
-                current = self.repo.get_member((state.get("data") or {})["member_id"])
-                duplicate = self._member(telegram_value)
-                if duplicate and current and str(duplicate["id"]) != str(current["id"]):
-                    raise ValueError
-                self.repo.update_member(
-                    (state.get("data") or {})["member_id"],
-                    {"full_name": parts[0], "birthday": birthday.isoformat(), "telegram_id": telegram_value},
-                )
-                reply = "✅ Xodim ma’lumotlari yangilandi."
-            elif name == "admin_followups":
-                offsets = [int(value.strip()) for value in text.split(",") if value.strip()]
-                if not offsets or any(value < 1 or value > 30 for value in offsets):
-                    raise ValueError
-                self.repo.set_setting("follow_up_offsets", sorted(set(offsets)))
-                reply = "✅ Keyingi eslatma oraliqlari saqlandi."
-            elif name == "admin_reminder_text":
-                if not 10 <= len(text) <= 3000:
-                    raise ValueError
-                self.repo.set_setting("reminder_message", text)
-                reply = "✅ Eslatma matni saqlandi."
-            elif name == "admin_test_mode":
-                month_text, period_text = [value.strip() for value in text.split("|", 1)]
-                year, month = [int(value) for value in month_text.split("-", 1)]
-                period = int(period_text)
-                if not 2020 <= year <= 2100 or not 1 <= month <= 12 or period not in (1, 2):
-                    raise ValueError
-                entries = scheduled_entries(self.repo.list_birthday_entries(), year, month, period)
-                unit = integer_amount(self.repo.get_setting("default_amount", DEFAULT_UNIT_AMOUNT), DEFAULT_UNIT_AMOUNT)
-                if not entries:
-                    reply = "🧪 Tanlangan davrda tug‘ilgan kun mavjud emas. Haqiqiy yozuv yaratilmadi."
-                else:
-                    test_collection = {
-                        "id": "test", "title": f"{MONTHS[month - 1]} sinov", "collection_month": month,
-                        "collection_period": period, "birthday_entry_ids": [row["id"] for row in entries],
-                        "birthday_count": len(entries), "unit_amount": unit, "amount": collection_amount(len(entries), unit),
-                        "deadline": f"{year}-{month:02d}-{period_bounds(year, month, period)[1]:02d}", "test_mode": True,
-                        "exclude_celebrants": False,
-                    }
-                    admin_member = self._member(telegram_id) or {"id": "admin", "full_name": "Administrator"}
-                    self._send(chat_id, "🧪 <b>SINOV REJIMI</b>\n\nHaqiqiy to‘lov va hisobotlarga yozilmadi.\n\n" + self.reminders._message(test_collection, admin_member))
-                    reply = f"✅ Hisob: {len(entries)} × {money(unit)} = {money(collection_amount(len(entries), unit))} so‘m."
-            elif name == "admin_add_member":
-                parts = [value.strip() for value in text.split("|")]
-                if len(parts) not in (2, 3) or len(parts[0]) < 3:
-                    raise ValueError
-                birthday = valid_birthday_input(parts[1])
-                if not birthday:
-                    raise ValueError
-                telegram_value = int(parts[2]) if len(parts) == 3 and parts[2] else None
-                if telegram_value and self._member(telegram_value):
-                    raise ValueError
-                row = self.repo.create_pending_member(telegram_value, parts[0], birthday.isoformat())
-                self.repo.update_member(row["id"], {"is_active": True, "approval_status": "approved"})
-                reply = "✅ Xodim qo‘shildi."
-            elif name in ("admin_new_collection", "admin_edit_collection"):
-                parts = [value.strip() for value in text.split("|")]
-                if len(parts) != 5 or len(parts[0]) < 3:
-                    raise ValueError
-                member_ids = [value.strip() for value in parts[1].split(",") if value.strip()]
-                if not member_ids or any(not self.repo.get_member(value) for value in member_ids):
-                    raise ValueError
-                amount = float(parts[2].replace(" ", "").replace(",", "."))
-                deadline = date.fromisoformat(parts[3])
-                reminder_date = date.fromisoformat(parts[4])
-                if amount <= 0 or reminder_date > deadline:
-                    raise ValueError
-                follow_offsets = self.repo.get_setting("follow_up_offsets", []) or []
-                follow_dates = []
-                for offset in follow_offsets:
-                    try:
-                        follow_dates.append((reminder_date.fromordinal(reminder_date.toordinal() + int(offset))).isoformat())
-                    except (TypeError, ValueError):
-                        pass
-                collection_values = {
-                        "title": parts[0],
-                        "birthday_member_id": member_ids[0],
-                        "birthday_member_ids": member_ids,
-                        "amount": amount,
-                        "deadline": deadline.isoformat(),
-                        "reminder_date": reminder_date.isoformat(),
-                        "follow_up_dates": follow_dates,
-                        "exclude_celebrants": bool(self.repo.get_setting("exclude_celebrants", True)),
-                        "notification_scope": self.repo.get_setting("notification_scope", "private"),
-                    }
-                if name == "admin_new_collection":
-                    collection_values["status"] = "active"
-                    collection = self.repo.create_collection(collection_values)
-                    reply = f"✅ “{html.escape(str(collection.get('title')))}” yig‘imi yaratildi va faollashtirildi."
-                else:
-                    collection = self.repo.update_collection(
-                        (state.get("data") or {})["collection_id"], collection_values
-                    )
-                    reply = f"✅ “{html.escape(str((collection or {}).get('title', parts[0])))}” yig‘imi yangilandi."
-            else:
-                self.repo.clear_state(telegram_id)
-                return
-        except (ValueError, TypeError, KeyError):
-            self._send(chat_id, "❌ Ma’lumot formati noto‘g‘ri. Ko‘rsatilgan formatda qayta kiriting yoki /start bilan bekor qiling.")
-            return
         self.repo.clear_state(telegram_id)
-        self._send(chat_id, reply)
+        self.send(chat_id, "✅ To‘lov chekingiz qabul qilindi!\n\n⏳ Administrator tasdig‘i kutilmoqda.", inline([[("📊 Mening to‘lov holatim", "menu:status:0")]]))
+        self.admin.notify_new_payment(payment, member, collection, chat_id, int(message["message_id"]), ledger)
+
+    _handle_receipt = handle_receipt
+
+    def _payment_callback_user(self, chat_id: int, telegram_id: int, member: dict[str, Any] | None, data: str) -> None:
+        if not member or not member_approved(member):
+            self.send(chat_id, "ℹ️ To‘lov uchun avval ishtirokchi sifatida ro‘yxatdan o‘ting va tasdiqlaning.")
+            return
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        collection_id = parts[2] if len(parts) > 2 else ""
+        if action == "view":
+            self.payment(chat_id, member, collection_id)
+            return
+        collection = self._active_collection(chat_id, collection_id)
+        if not collection:
+            return
+        if action == "receipt":
+            self.receipt_selection(chat_id, telegram_id, member, collection)
+        elif action == "tog" and len(parts) == 4:
+            state = self.repo.get_state(telegram_id) or {}
+            data_state = state.get("data") or {}
+            selected = [str(value) for value in data_state.get("selected", [])] if state.get("state") == "payment_select" and str(data_state.get("collection_id")) == collection_id else []
+            target = parts[3]
+            selected = [value for value in selected if value != target] if target in selected else selected + [target]
+            self.receipt_selection(chat_id, telegram_id, member, collection, selected)
+        elif action == "next":
+            state = self.repo.get_state(telegram_id) or {}
+            data_state = state.get("data") or {}
+            if state.get("state") != "payment_select" or str(data_state.get("collection_id")) != collection_id:
+                self.send(chat_id, "❌ Tanlov eskirgan. Qayta tanlang.")
+                return
+            self._confirm_amount(chat_id, telegram_id, member, collection, [str(value) for value in data_state.get("selected", [])], "birthday")
+        elif action == "scope" and len(parts) == 4:
+            view = self.ledger().breakdown(member, collection)
+            if parts[3] == "all":
+                ids = [str(row["id"]) for row, status, _ in view["items"] if status in ("unpaid", "rejected")]
+                self._confirm_amount(chat_id, telegram_id, member, collection, ids, "collection")
+            else:
+                self._confirm_amount(chat_id, telegram_id, member, collection, [parts[3]], "birthday")
+        elif action == "confirm":
+            state = self.repo.get_state(telegram_id) or {}
+            state_data = state.get("data") or {}
+            if state.get("state") != "payment_receipt_confirm" or str(state_data.get("collection_id")) != collection_id:
+                self.send(chat_id, "❌ To‘lov tanlovi eskirgan. Qayta tanlang.")
+                return
+            self.repo.set_state(telegram_id, "payment_receipt", state_data)
+            self.send(chat_id, "📎 To‘lov chekini rasm yoki PDF hujjat ko‘rinishida yuboring.\n\nBekor qilish: /start")
+
+    # ------------------------------------------------------------------
+    # update dispatch
+    # ------------------------------------------------------------------
+    def _handle_callback(self, callback: dict[str, Any]) -> None:
+        try:
+            self.telegram.answer_callback(str(callback.get("id", "")))
+        except Exception:
+            logger.warning("Callback acknowledgement failed")
+        data = str(callback.get("data", ""))
+        telegram_id = int((callback.get("from") or {}).get("id", 0))
+        chat_id = int(((callback.get("message") or {}).get("chat") or {}).get("id", telegram_id))
+        if len(data) > 64 or not re.fullmatch(r"[A-Za-z0-9:_-]+", data):
+            self.send(chat_id, "❌ Noto‘g‘ri tugma ma’lumoti.")
+            return
+        if data.startswith("register:"):
+            self._registration_callback(chat_id, telegram_id, data.split(":", 1)[1])
+            return
+        if data.startswith(ADMIN_PREFIXES):
+            if not self.is_admin(telegram_id):
+                self.send(chat_id, "⛔ Administrator ruxsati talab qilinadi.")
+                return
+            self.admin.handle_callback(chat_id, telegram_id, data)
+            return
+        member = self.member_by_telegram(telegram_id)
+        if not self.has_access(telegram_id, member):
+            self.access_denied(chat_id, member)
+            return
+        try:
+            if data == "menu:home":
+                self.welcome(chat_id, telegram_id, member)
+            elif data == "menu:birthdays":
+                self.birthdays(chat_id)
+            elif data == "menu:payment":
+                self.payment(chat_id, member)
+            elif data == "menu:history":
+                self.history(chat_id, member)
+            elif data.startswith("hist:y:"):
+                self.history(chat_id, member, int(data.rsplit(":", 1)[1]))
+            elif data.startswith("history:year:"):
+                self.history(chat_id, member, int(data.rsplit(":", 1)[1]))
+            elif data.startswith("history:month:"):
+                _, _, year_text, month_text = data.split(":", 3)
+                self.history_month(chat_id, member or {}, int(year_text), int(month_text))
+            elif data == "menu:calendar":
+                self.calendar_menu(chat_id)
+            elif data.startswith("calendar:"):
+                month = int(data.rsplit(":", 1)[1])
+                if 1 <= month <= 12:
+                    self.calendar_month(chat_id, month)
+            elif data.startswith("menu:status:"):
+                self.status(chat_id, member, int(data.rsplit(":", 1)[1]))
+            elif data == "menu:profile":
+                self.profile(chat_id, telegram_id, member)
+            elif data == "menu:card":
+                self.card_info(chat_id)
+            elif data.startswith("pay:"):
+                self._payment_callback_user(chat_id, telegram_id, member, data)
+        except ValueError:
+            self.send(chat_id, "❌ Noto‘g‘ri tugma ma’lumoti.")
 
     def _handle_message(self, message: dict[str, Any]) -> None:
         user = message.get("from") or {}
@@ -1243,68 +823,60 @@ class BotService:
                 self.repo.clear_state(telegram_id)
             except DatabaseError:
                 logger.warning("Could not clear conversation state for /start")
-            self._start(chat_id, user)
+            self.start(chat_id, user)
             return
-        member = self._member(telegram_id)
-        state = self.repo.get_state(telegram_id)
-        if state and state.get("state") == "registration_name":
-            if not 3 <= len(text) <= 100 or any(char.isdigit() for char in text):
-                self._send(chat_id, "❌ Ism va familiyani to‘liq, raqamlarsiz kiriting.")
-                return
-            self.repo.set_state(telegram_id, "registration_birthday", {"full_name": text})
-            self._send(chat_id, "🎂 Tug‘ilgan sanangizni DD.MM.YYYY formatida kiriting:")
+        if command:
+            # Any command cancels an unfinished dialogue.
+            self.repo.clear_state(telegram_id)
+            state = None
+        else:
+            state = self.repo.get_state(telegram_id)
+        state_name = str((state or {}).get("state", ""))
+        member = self.member_by_telegram(telegram_id)
+        if state_name == "registration_name":
+            self._registration_name(chat_id, telegram_id, text)
             return
-        if state and state.get("state") == "registration_birthday":
-            self._finish_registration(chat_id, telegram_id, state, text)
+        if state_name == "registration_birthday":
+            self._registration_birthday(chat_id, telegram_id, state or {}, text)
             return
-        if state and state.get("state") == "registration_confirm":
-            self._send(chat_id, "ℹ️ Ma’lumotni tasdiqlash yoki tahrirlash tugmasini bosing.")
+        if state_name == "registration_confirm":
+            self.send(chat_id, "ℹ️ Ma’lumotni tasdiqlash yoki tahrirlash tugmasini bosing.")
             return
-        if state and state.get("state") == "payment_receipt":
-            if not self._approved(member):
-                self._deny_member(chat_id)
-                return
-            self._handle_receipt(chat_id, message, member, state)
-            return
-        if state and str(state.get("state", "")).startswith("admin_"):
-            if not self._is_admin(telegram_id):
+        if state_name.startswith("admin_"):
+            if not self.is_admin(telegram_id):
                 self.repo.clear_state(telegram_id)
-                self._send(chat_id, "⛔ Administrator ruxsati talab qilinadi.")
+                self.send(chat_id, "⛔ Administrator ruxsati talab qilinadi.")
                 return
-            if state.get("state") == "admin_import_file":
-                self._handle_schedule_file(chat_id, telegram_id, message)
-            elif state.get("state") == "admin_import_confirm":
-                self._send(chat_id, "ℹ️ Importni tasdiqlash yoki bekor qilish tugmasini bosing.")
-            else:
-                self._handle_admin_state(chat_id, telegram_id, state, text)
+            self.admin.handle_state(chat_id, telegram_id, state or {}, message, text)
             return
-        if not self._approved(member) and not self._is_admin(telegram_id):
-            self._deny_member(chat_id)
+        if command == "/admin" and self.is_admin(telegram_id):
+            self.admin.panel(chat_id)
+            return
+        if not self.has_access(telegram_id, member):
+            self.access_denied(chat_id, member)
+            return
+        if state_name == "payment_receipt":
+            self.handle_receipt(chat_id, message, member or {}, state or {})
+            return
+        if state_name in ("payment_select", "payment_receipt_confirm"):
+            self.send(chat_id, "ℹ️ Iltimos, tugmalardan birini tanlang yoki /start bilan bekor qiling.")
             return
         if command == "/birthdays":
-            self._birthdays(chat_id)
+            self.birthdays(chat_id)
         elif command == "/payment":
-            if member:
-                self._payment(chat_id, member)
-            else:
-                self._send(chat_id, "ℹ️ Shaxsiy to‘lov holati uchun administrator xodim sifatida ham ro‘yxatda bo‘lishi kerak.")
+            self.payment(chat_id, member)
         elif command == "/status":
-            if member:
-                self._status(chat_id, member)
+            self.status(chat_id, member)
         elif command == "/history":
-            if member:
-                self._history(chat_id, member)
-            else:
-                self._send(chat_id, "ℹ️ Shaxsiy tarix uchun administrator xodim sifatida ham ro‘yxatda bo‘lishi kerak.")
+            self.history(chat_id, member)
         elif command == "/calendar":
-            self._calendar_menu(chat_id)
+            self.calendar_menu(chat_id)
         elif command == "/profile":
-            if member:
-                self._profile(chat_id, member)
+            self.profile(chat_id, telegram_id, member)
         elif command:
-            self._send(chat_id, "❓ Noma’lum buyruq. /start orqali menyuni oching.")
+            self.send(chat_id, "❓ Noma’lum buyruq. /start orqali menyuni oching.")
         else:
-            self._welcome(chat_id, telegram_id, member)
+            self.welcome(chat_id, telegram_id, member)
 
     def process_update(self, update: dict[str, Any]) -> None:
         if not isinstance(update, dict):
@@ -1318,6 +890,9 @@ class BotService:
             return
         if callback is not None and not self._valid_callback(callback):
             return
+        chat = (message or (callback or {}).get("message") or {}).get("chat") or {}
+        if chat.get("type") not in (None, "private"):
+            return  # Private chats only: never act inside groups.
         if not self.repo.claim_update(update_id):
             return
         try:

@@ -14,6 +14,7 @@ class FakeTelegram:
         self.copies: list[tuple[int, int, int]] = []
         self.documents: list[tuple[int, str]] = []
         self.files: dict[str, bytes] = {}
+        self.commands: list[dict[str, Any]] = []
 
     def send_message(self, chat_id: Any, text: str, reply_markup=None, parse_mode="HTML"):
         self.messages.append({"chat_id": chat_id, "text": text, "reply_markup": reply_markup})
@@ -22,7 +23,7 @@ class FakeTelegram:
     def answer_callback(self, callback_id: str, text: str = "") -> None:
         self.callbacks.append(callback_id)
 
-    def copy_message(self, to_chat_id: int, from_chat_id: int, message_id: int) -> None:
+    def copy_message(self, to_chat_id: int, from_chat_id: int, message_id: int, caption=None, reply_markup=None) -> None:
         self.copies.append((to_chat_id, from_chat_id, message_id))
 
     def send_document(self, chat_id: int, content: bytes, filename: str, caption: str = "") -> None:
@@ -32,12 +33,22 @@ class FakeTelegram:
     def download_file(self, file_id: str, max_bytes: int = 5 * 1024 * 1024) -> bytes:
         return self.files[file_id]
 
+    def set_commands(self, commands, scope=None, language_code=None):
+        self.commands.append({"commands": deepcopy(commands), "scope": deepcopy(scope), "language_code": language_code})
+
 
 class FakeRepository:
     def __init__(self) -> None:
         self.members: list[dict[str, Any]] = []
         self.states: dict[int, dict[str, Any]] = {}
-        self.settings: dict[str, Any] = {}
+        self.settings: dict[str, Any] = {
+            "bot_mode": "active",
+            "automation_enabled": True,
+            "default_amount": 101_000,
+            "monthly_collection_days": [15, 28],
+            "exclude_celebrants": True,
+            "payment_card": {"number": "5614688706098539", "holder": ""},
+        }
         self.collections: list[dict[str, Any]] = []
         self.payments: list[dict[str, Any]] = []
         self.payment_birthdays: list[dict[str, Any]] = []
@@ -80,6 +91,36 @@ class FakeRepository:
         row = self.get_member(member_id)
         if row:
             row.update(values)
+        return row
+
+    def sync_member_birthday(self, member, active=True):
+        row = next((item for item in self.birthdays if str(item.get("linked_member_id")) == str(member["id"])), None)
+        parsed = datetime.fromisoformat(str(member["birthday"])[:10])
+        values = {
+            "full_name": member["full_name"], "normalized_name": normalize_name(member["full_name"]),
+            "birth_day": parsed.day, "birth_month": parsed.month, "birth_year": parsed.year,
+            "linked_member_id": member["id"], "is_active": active,
+        }
+        if row:
+            row.update(values)
+            return row
+        row = {"id": self._id("birthday"), **values}
+        self.birthdays.append(row)
+        return row
+
+    def release_member_birthday(self, member_id, deactivate=False):
+        for row in self.birthdays:
+            if str(row.get("linked_member_id")) == str(member_id):
+                row["is_active"] = not deactivate
+                if not deactivate:
+                    row["linked_member_id"] = None
+
+    def link_member_entry(self, member_id, birthday_id):
+        row = next(item for item in self.birthdays if str(item["id"]) == str(birthday_id))
+        row["linked_member_id"] = member_id
+        for payment in self.payments:
+            if payment.get("payer_birthday_id") == birthday_id and payment.get("member_id") is None:
+                payment["member_id"] = member_id
         return row
 
     def get_state(self, telegram_id):
@@ -140,6 +181,9 @@ class FakeRepository:
     def list_month_collections(self, year, month, test_mode=False):
         return deepcopy([row for row in self.collections if row.get("collection_year") == year and row.get("collection_month") == month and bool(row.get("test_mode", False)) == test_mode])
 
+    def list_year_collections(self, year, test_mode=False):
+        return deepcopy([row for row in self.collections if row.get("collection_year") == year and bool(row.get("test_mode", False)) == test_mode])
+
     def ensure_automatic_collection(self, values):
         existing = next((row for row in self.collections if row.get("collection_year") == values["collection_year"] and row.get("collection_month") == values["collection_month"] and row.get("collection_period") == values["collection_period"] and bool(row.get("test_mode", False)) == bool(values.get("test_mode", False))), None)
         return existing or self.create_collection(values)
@@ -176,7 +220,18 @@ class FakeRepository:
     def payment_items(self, member_id, collection_id):
         rows = self.list_payments(member_id=member_id, collection_id=collection_id)
         for row in rows:
-            row["birthday_ids"] = [item["birthday_id"] for item in self.list_payment_birthdays(payment_id=row["id"])]
+            items = self.list_payment_birthdays(payment_id=row["id"])
+            row["birthday_ids"] = [item["birthday_id"] for item in items]
+            row["birthday_amounts"] = {str(item["birthday_id"]): int(item.get("amount") or 0) for item in items}
+        return rows
+
+    def payments_with_items(self, collection_ids):
+        wanted = {str(value) for value in collection_ids}
+        rows = [deepcopy(row) for row in self.payments if str(row.get("collection_id")) in wanted]
+        for row in rows:
+            items = self.list_payment_birthdays(payment_id=row["id"])
+            row["birthday_ids"] = [item["birthday_id"] for item in items]
+            row["birthday_amounts"] = {str(item["birthday_id"]): int(item.get("amount") or 0) for item in items}
         return rows
 
     def save_receipt(self, member_id, collection_id, amount, receipt_file_id, birthday_ids=None, payment_scope="collection"):
@@ -222,11 +277,12 @@ class FakeRepository:
     def finish_delivery(self, dedupe_key, success, error=None):
         self.deliveries[dedupe_key] = "sent" if success else "failed"
 
-    def list_notification_deliveries(self):
-        return [
+    def list_notification_deliveries(self, limit=None):
+        rows = [
             {"dedupe_key": key, "kind": "test", "chat_id": "—", "status": status, "sent_at": None, "last_error": None}
             for key, status in self.deliveries.items()
         ]
+        return rows[:limit] if limit else rows
 
     def claim_cron_run(self, run_key, local_date):
         if self.cron_runs.get(run_key) in ("processing", "completed"):

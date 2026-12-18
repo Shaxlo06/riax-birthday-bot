@@ -80,10 +80,29 @@ def personal_amount(
     return collection_amount(count, unit_amount)
 
 
-def reminder_day(period: int) -> int:
-    return 5 if period == 1 else 15
+DEFAULT_REMINDER_DAYS = (15, 28)
 
 
-def default_deadline(year: int, month: int, period: int) -> date:
+def reminder_days(value: Any) -> tuple[int, int]:
+    """Validated (first, second) reminder days; defaults to 15 and 28."""
+    try:
+        days = [int(item) for item in (value or [])]
+    except (TypeError, ValueError):
+        return DEFAULT_REMINDER_DAYS
+    if len(days) != 2 or days[0] == days[1] or any(not 1 <= day <= 28 for day in days):
+        return DEFAULT_REMINDER_DAYS
+    first, second = sorted(days)
+    return first, second
+
+
+def reminder_day(period: int, days: Any = None) -> int:
+    first, second = reminder_days(days)
+    return first if period == 1 else second
+
+
+def default_deadline(year: int, month: int, period: int, start: date | None = None, days: int = 0) -> date:
+    """Period end by default; or `days` after the reminder when configured."""
+    if start is not None and days > 0:
+        return date.fromordinal(start.toordinal() + days)
     _, end = period_bounds(year, month, period)
     return date(year, month, end)

@@ -25,9 +25,9 @@ def _date_parts(value: Any) -> tuple[int, int, int | None] | None:
             return parsed.day, parsed.month, parsed.year
         except ValueError:
             pass
-    for fmt in ("%d.%m", "%d/%m"):
+    for separator, fmt in ((".", "%d.%m.%Y"), ("/", "%d/%m/%Y")):
         try:
-            parsed = datetime.strptime(text, fmt)
+            parsed = datetime.strptime(f"{text.rstrip('./')}{separator}2000", fmt)
             return parsed.day, parsed.month, None
         except ValueError:
             pass
