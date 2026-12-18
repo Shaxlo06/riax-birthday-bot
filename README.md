@@ -8,9 +8,22 @@ RIAX kafedrasi xodimlari uchun tug‘ilgan kun, to‘lov va eslatmalarni boshqar
 - `riax_bot/` — Telegram, Supabase PostgREST, bot oqimlari va cron logikasi.
 - `supabase/migrations/001_riax_bot_runtime.sql` — serverless runtime uchun asosiy qo‘shimchalar.
 - `supabase/migrations/002_billing_calendar.sql` — yillik jadval, davriy to‘lov, audit va cron deduplikatsiyasi.
-- `supabase/migrations/003_excel_history_and_fixed_schedule.sql` — Excel tarixi, 101 000 so‘mlik tarif va 1/15/28 kunlik jadval.
-- `scripts/import_birthday_excel.py` — shaxsiy Excel faylini repoga ko‘chirmasdan idempotent import qiladi.
-- `vercel.json` — oy boshidagi axborot hamda 15/28-kun eslatmalari (`04:00 UTC = 09:00 Asia/Tashkent`).
+- `supabase/migrations/003_excel_history_and_fixed_schedule.sql` — oldingi versiya sozlamalari.
+- `supabase/migrations/004_birthday_events_and_payments.sql` — zaxira nusxa, tug‘ilgan kunlar, to‘lovlar va audit jurnali.
+- `riax_bot/ledger.py` — to‘lov holatlarining yagona manbai; `riax_bot/formatting.py` — yagona matn formatteri.
+- `vercel.json` — 15 va 28-sana eslatmalari (`04:00 UTC = 09:00 Asia/Tashkent`).
+
+| Ma’lumot | Jadval |
+|---|---|
+| Xodimlar | `annual_birthdays` (`source_id` — Excel tartib raqami) |
+| Telegram foydalanuvchilari | `members` (`annual_birthdays.linked_member_id` orqali bog‘lanadi) |
+| Tug‘ilgan kunlar | `birthday_events` |
+| To‘lovlar | `birthday_payments`, `UNIQUE (payer_id, birthday_event_id)` |
+| Eslatmalar jurnali | `notification_deliveries`, `cron_runs` |
+| Sozlamalar | `bot_settings` |
+| Audit | `audit_logs` |
+
+Eski `collections` va `payments` jadvallari o‘chirilmagan; undagi kutilayotgan cheklar admin panelda ko‘rinadi.
 
 Vercel’da Root Directory bo‘sh qolishi kerak. Framework Preset `Other` yoki auto-detection bo‘lishi mumkin. Eski `api/*.py` build/route qoidalari ishlatilmaydi.
 
@@ -20,7 +33,7 @@ Quyidagi nomlar o‘zgartirilmaydi:
 
 - `BOT_TOKEN`
 - `SUPABASE_URL`
-- `SUPABASE_KEY` — server-side `service_role` kaliti bo‘lishi kerak
+- `SUPABASE_KEY` (yoki `SUPABASE_SERVICE_ROLE_KEY`) — server-side `service_role` kaliti
 - `ADMIN_ID`
 - `CRON_SECRET`
 - `WEBHOOK_SECRET`
@@ -29,16 +42,9 @@ Qiymatlarni `.env` yoki Git tarixiga kiritmang.
 
 ## Supabase
 
-Migratsiyalar tartib bilan bajariladi. Ular mavjud `members`, `collections`, `payments`, `reminders` jadvallarini yoki ularning ma’lumotlarini o‘chirmaydi va RLS’ni o‘chirmaydi. Ommaviy avtomatik eslatmalar administrator sinovidan keyin paneldan yoqiladi.
+Migratsiyalar tartib bilan SQL Editor’da bajariladi, takroran bajarish xavfsiz. `004` mavjud jadvallarni avval `riax_backup_004` sxemasiga nusxalaydi va hech narsani o‘chirmaydi. Yangi kod **faqat 004 bajarilgandan keyin** deploy qilinadi.
 
-Shaxsiy Excel avval dry-run bilan tekshiriladi, so‘ng faqat lokal yo‘ldan import qilinadi:
-
-```powershell
-.\.venv\Scripts\python.exe scripts\import_birthday_excel.py "C:\lokal\fayl.xlsx"
-.\.venv\Scripts\python.exe scripts\import_birthday_excel.py "C:\lokal\fayl.xlsx" --apply
-```
-
-Faylning o‘zi Git tarixiga qo‘shilmaydi. Tasdiqlangan import to‘lovlari takroriy ishga tushirishda o‘zgartirilmaydi.
+Xodimlarning shaxsiy ma’lumotlari va to‘lovlar tarixi bo‘lgan seed fayli `supabase/private/` papkasida, faqat lokal saqlanadi: repozitoriy ochiq, shuning uchun uni Git’ga qo‘shmang.
 
 ## Lokal test
 

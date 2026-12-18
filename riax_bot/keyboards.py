@@ -14,9 +14,9 @@ def inline(rows: list[list[tuple[str, str]]]) -> dict[str, Any]:
 def main_menu(is_admin: bool = False) -> dict[str, Any]:
     rows = [
         [("🎂 Shu oydagi tug‘ilgan kunlar", "menu:birthdays")],
-        [("📅 Barcha tug‘ilgan kunlar", "menu:calendar")],
-        [("💳 Mening to‘lovlarim", "menu:status:0"), ("📊 To‘lovlar tarixi", "menu:history")],
-        [("💰 Karta raqami", "menu:card"), ("👤 Mening profilim", "menu:profile")],
+        [("🗓 Barcha tug‘ilgan kunlar", "menu:calendar")],
+        [("💳 Mening to‘lovlarim", "menu:payments")],
+        [("📊 To‘lovlar tarixi", "menu:history")],
     ]
     if is_admin:
         rows.append([("⚙️ Admin panel", "admin:panel")])
@@ -26,15 +26,14 @@ def main_menu(is_admin: bool = False) -> dict[str, Any]:
 def admin_menu() -> dict[str, Any]:
     return inline(
         [
-            [("👥 Xodimlar", "admin:cat:members")],
-            [("📅 Tug‘ilgan kunlar va jadval", "admin:cat:calendar")],
-            [("💳 To‘lovlarni boshqarish", "admin:cat:payments")],
-            [("📊 Monitoring va hisobotlar", "admin:cat:reports")],
-            [("🔔 Avtomatik eslatmalar", "admin:cat:reminders")],
-            [("⚙️ Bot sozlamalari", "admin:settings")],
-            [("🚀 Botni faollashtirish", "admin:activate")],
-            [("🩺 Tizim tekshiruvi", "admin:diag")],
-            [("🏠 Asosiy menyu", "menu:home")],
+            [("👥 Ishtirokchilar", "admin:people")],
+            [("💰 To‘lovni belgilash", "adm:pl:mark")],
+            [("📋 To‘lovlar monitoringi", "adm:pl:mon")],
+            [("❌ To‘lamaganlar", "adm:pl:unp")],
+            [("📥 Excel yuklab olish", "admin:excel")],
+            [("📢 Eslatma yuborish", "admin:remind")],
+            [("⚙️ Sozlamalar", "admin:settings")],
+            [("🔙 Asosiy menyu", "menu:home")],
         ]
     )
 
@@ -43,9 +42,11 @@ def registration_choice() -> dict[str, Any]:
     return inline([[("✅ Ha", "register:yes"), ("❌ Yo‘q", "register:no")]])
 
 
-def navigation(back: str = "menu:home") -> list[list[tuple[str, str]]]:
-    return [[("🔙 Orqaga", back), ("🏠 Asosiy menyu", "menu:home")]]
+def home_row() -> list[list[tuple[str, str]]]:
+    return [[("🔙 Asosiy menyu", "menu:home")]]
 
 
 def admin_back(back: str = "admin:panel") -> list[list[tuple[str, str]]]:
+    if back == "admin:panel":
+        return [[("🔙 Admin panel", back)]]
     return [[("🔙 Orqaga", back), ("⚙️ Admin panel", "admin:panel")]]

@@ -1,533 +1,491 @@
+"""All names below are fictional: the repository is public."""
+
 from datetime import date, datetime
 import io
+import json
+import pathlib
 
 import pytest
 import requests
 from fastapi.testclient import TestClient
-from openpyxl import Workbook, load_workbook
+from openpyxl import load_workbook
 
 from app import create_app
 from riax_bot.config import Settings
-from riax_bot.billing import collection_amount, normalize_name, period_for_day, scheduled_entries
 from riax_bot.database import DatabaseError, SupabaseRepository
-from riax_bot.dates import next_birthday, upcoming_members
-from riax_bot.excel_io import parse_schedule_xlsx
-from riax_bot.excel_import import build_private_import_sql, read_private_workbook
-from riax_bot.ledger import Ledger
-from riax_bot.service import BotService
+from riax_bot.service import BotService, split_message
 from riax_bot.telegram import TelegramClient, TelegramError
-from tests.fakes import FakeRepository, FakeTelegram
+from tests.fakes import FakeRepository, FakeTelegram, link, seed
+
+ADMIN = 999
+DECEMBER = date(2026, 12, 18)
+PEOPLE = [
+    ("Adminova Asal Olim qizi", date(2000, 5, 6)),       # 1, the administrator
+    ("Birinchi Barno Olim qizi", date(1991, 9, 9)),      # 2
+    ("Ikkinchi Intizor Olim qizi", date(1993, 12, 5)),   # 3
+    ("Uchinchi Umida Olim qizi", date(1996, 12, 30)),    # 4
+    ("To‘rtinchi Ra’no Olim qizi", date(1990, 1, 16)),   # 5
+    ("Beshinchi Bahor Olim qizi", date(1988, 5, 28)),    # 6
+]
+PAID = {2: {1, 3, 4, 5, 6}, 3: {1, 2, 4, 5, 6}, 4: {1, 2, 5}, 5: {1, 4}}
+FORBIDDEN = ("TO‘LANGAN", "TO‘LANMAGAN", "SHAXSIY TUG‘ILGAN KUN", "PAID", "UNPAID", "EXEMPT", "SO‘M")
 
 
-def make_runtime():
-    settings = Settings("123:test", "https://example.supabase.co", "key", 999, "cron", "webhook")
-    repo = FakeRepository()
-    telegram = FakeTelegram()
-    service = BotService(settings, repo, telegram)
-    return settings, repo, telegram, service
+class Bot:
+    def __init__(self, today=DECEMBER):
+        self.settings = Settings("123:test", "https://example.supabase.co", "key", ADMIN, "cron", "webhook")
+        self.repo, self.telegram = FakeRepository(), FakeTelegram()
+        seed(self.repo, PEOPLE, PAID)
+        link(self.repo, 1, ADMIN)
+        link(self.repo, 3, 30)
+        link(self.repo, 4, 40)
+        self.service = BotService(self.settings, self.repo, self.telegram)
+        self.service.reminders.pause_seconds = 0
+        self.update_id = 0
+        self.set_today(today)
+
+    def set_today(self, today):
+        self.service.today = lambda: today
+
+    def _process(self, body):
+        self.update_id += 1
+        self.service.process_update({"update_id": self.update_id, **body})
+
+    def say(self, user, text):
+        self._process({"message": {"message_id": 1, "from": {"id": user}, "chat": {"id": user}, "text": text}})
+        return self.last["text"]
+
+    def press(self, user, data):
+        before = len(self.telegram.edits)
+        self._process({"callback_query": {"id": "1", "from": {"id": user}, "data": data, "message": {"message_id": 7, "chat": {"id": user}}}})
+        shown = self.telegram.edits if len(self.telegram.edits) > before else self.telegram.messages
+        return shown[-1]["text"] if shown else ""
+
+    @property
+    def last(self):
+        return self.telegram.messages[-1]
+
+    def event_id(self, number):
+        return next(row["id"] for row in self.repo.events if row["employee_id"] == 100 + number)
 
 
-def message(update_id, user_id, text=None, **extra):
-    payload = {"update_id": update_id, "message": {"message_id": update_id, "from": {"id": user_id}, "chat": {"id": user_id}}}
-    if text is not None:
-        payload["message"]["text"] = text
-    payload["message"].update(extra)
-    return payload
+@pytest.fixture
+def bot():
+    return Bot()
 
 
-def callback(update_id, user_id, data):
-    return {"update_id": update_id, "callback_query": {"id": f"cb-{update_id}", "from": {"id": user_id}, "message": {"chat": {"id": user_id}}, "data": data}}
+def buttons(message):
+    return [button for row in (message["reply_markup"] or {}).get("inline_keyboard", []) for button in row]
 
 
-def approved_member(repo, telegram_id=10, birthday="1990-05-10"):
-    row = repo.create_pending_member(telegram_id, "Dilnoza Test", birthday)
-    repo.update_member(row["id"], {"is_active": True, "approval_status": "approved"})
-    return row
+def labels(message):
+    return [button["text"] for button in buttons(message)]
 
 
-def test_health_webhook_auth_and_cron_auth():
-    settings, repo, telegram, _ = make_runtime()
-    client = TestClient(create_app(settings, repo, telegram))
+# ----- user screens --------------------------------------------------------
+def test_start_shows_exact_menu_and_admin_button_only_to_admin(bot):
+    menu = ["🎂 Shu oydagi tug‘ilgan kunlar", "🗓 Barcha tug‘ilgan kunlar", "💳 Mening to‘lovlarim", "📊 To‘lovlar tarixi"]
+    assert bot.say(30, "/start") == "🌸 Assalomu alaykum!\n\n👇 Kerakli bo‘limni tanlang:"
+    assert labels(bot.last) == menu
+    bot.say(ADMIN, "/start")
+    assert labels(bot.last) == [*menu, "⚙️ Admin panel"]
+
+
+def test_current_month_birthdays(bot):
+    assert bot.press(30, "menu:birthdays") == (
+        "🎄 <b>Dekabr oyida 2 ta tug‘ilgan kun:</b>\n\n"
+        "🎂 1. Ikkinchi Intizor — 5-dekabr\n\n🎂 2. Uchinchi Umida — 30-dekabr"
+    )
+    bot.set_today(date(2027, 6, 1))
+    assert bot.press(30, "menu:birthdays") == "🌸 Ushbu oyda tug‘ilgan kunlar mavjud emas."
+
+
+def test_all_birthdays_in_one_message_from_september(bot):
+    assert bot.press(30, "menu:calendar") == (
+        "🍂 <b>SENTYABR — 1 ta</b>\n\n1. Birinchi Barno — 9-sentyabr\n\n"
+        "🍁 <b>OKTYABR — 0 ta</b>\n\n🍂 <b>NOYABR — 0 ta</b>\n\n"
+        "🎄 <b>DEKABR — 2 ta</b>\n\n1. Ikkinchi Intizor — 5-dekabr\n2. Uchinchi Umida — 30-dekabr\n\n"
+        "❄️ <b>YANVAR — 1 ta</b>\n\n1. To‘rtinchi Ra’no — 16-yanvar\n\n"
+        "☃️ <b>FEVRAL — 0 ta</b>\n\n🌷 <b>MART — 0 ta</b>\n\n🌸 <b>APREL — 0 ta</b>\n\n"
+        "🌺 <b>MAY — 2 ta</b>\n\n1. Adminova Asal — 6-may\n2. Beshinchi Bahor — 28-may\n\n"
+        "☀️ <b>IYUN — 0 ta</b>\n\n🏖 <b>IYUL — 0 ta</b>\n\n🌻 <b>AVGUST — 0 ta</b>\n\n"
+        "👥 Jami: 6 nafar ishtirokchi."
+    )
+
+
+def test_my_payments_are_personal_and_use_only_emoji(bot):
+    assert bot.press(30, "menu:payments") == "💳 <b>DEKABR</b>\n\n1. Ikkinchi Intizor — 5-dekabr 🎁\n2. Uchinchi Umida — 30-dekabr ❌"
+    assert bot.press(40, "menu:payments") == "💳 <b>DEKABR</b>\n\n1. Ikkinchi Intizor — 5-dekabr ✅\n2. Uchinchi Umida — 30-dekabr 🎁"
+    assert bot.press(ADMIN, "menu:payments").count("✅") == 2
+    bot.set_today(date(2027, 5, 10))
+    assert bot.press(ADMIN, "menu:payments") == "💳 <b>MAY</b>\n\n1. Adminova Asal — 6-may 🎁\n2. Beshinchi Bahor — 28-may ❌"
+
+
+def test_history_is_immediate_and_hides_future_prepayments(bot):
+    expected = (
+        "📊 <b>TO‘LOVLAR TARIXI</b>\n\n🍂 <b>SENTYABR</b>\n\n1. Birinchi Barno — 9-sentyabr ✅\n\n"
+        "🎄 <b>DEKABR</b>\n\n1. Ikkinchi Intizor — 5-dekabr ✅\n2. Uchinchi Umida — 30-dekabr 🎁"
+    )
+    assert bot.press(40, "menu:history") == expected
+    assert labels(bot.last) == ["🔙 Asosiy menyu"]
+    bot.set_today(date(2027, 1, 1))
+    assert bot.press(40, "menu:history") == expected + "\n\n❄️ <b>YANVAR</b>\n\n1. To‘rtinchi Ra’no — 16-yanvar ✅"
+
+
+def test_user_screens_never_contain_status_words(bot):
+    for data in ("menu:birthdays", "menu:calendar", "menu:payments", "menu:history"):
+        text = bot.press(30, data).upper()
+        assert not any(word in text.replace("📊 <B>TO‘LOVLAR TARIXI</B>", "") for word in FORBIDDEN)
+
+
+def test_buttons_and_commands_of_older_versions_still_answer(bot):
+    for data in ("menu:profile", "menu:card", "pay:receipt:1", "menu:home"):
+        assert bot.press(30, data).startswith("🌸 Assalomu alaykum!")
+    assert bot.press(30, "menu:status:0").startswith("💳")
+    assert bot.press(30, "history:year:2026").startswith("📊")
+    assert bot.press(30, "calendar:5").startswith("🍂")
+    for command, start in (("/birthdays", "🎄"), ("/calendar", "🍂"), ("/status", "💳"), ("/history", "📊"), ("/profile", "🌸"), ("salom", "🌸")):
+        assert bot.say(30, command).startswith(start)
+    for data in ("admin:cat:payments", "adm:dash:0", "collection:close:1", "settings:toggle:exclude"):
+        assert "ADMIN PANEL" in bot.press(ADMIN, data)
+
+
+def test_next_period_opens_in_september(bot):
+    bot.set_today(date(2027, 9, 10))
+    text = bot.press(40, "menu:history")
+    assert "1. Birinchi Barno — 9-sentyabr ❌" in text and "DEKABR" not in text
+    assert len([row for row in bot.repo.events if row["accounting_period"] == "2027-2028"]) == 6
+    bot.press(40, "menu:history")
+    assert len(bot.repo.events) == 12
+
+
+# ----- access and registration ---------------------------------------------
+def test_every_admin_callback_is_refused_for_others(bot):
+    pair = f"{bot.event_id(4)}:103"
+    snapshot = json.dumps(bot.repo.event_payments)
+    for user in (30, 12345):
+        for data in ("admin:panel", "admin:people", "admin:excel", "admin:settings", f"adm:ps:paid:{pair}", "adm:pl:mon",
+                     "member:reject:1", "payment:approve:1", "adm:auto:0", "adm:remok:2026:12", "admin:amount"):
+            assert "ruxsati" in bot.press(user, data)
+        assert "ADMIN" not in bot.say(user, "/admin")
+    assert json.dumps(bot.repo.event_payments) == snapshot and not bot.telegram.documents
+
+
+def test_registration_links_to_existing_employee_after_admin_approval(bot):
+    assert "ishtirok etasizmi" in bot.say(50, "/start")
+    bot.press(50, "register:yes")
+    bot.say(50, "Ra’no To‘rtinchi")
+    bot.say(50, "16.01.1990")
+    bot.press(50, "register:confirm")
+    request = bot.last
+    assert request["chat_id"] == ADMIN and "To‘rtinchi Ra’no — 16-yanvar" in request["text"]
+    assert "tasdig‘ini kutmoqda" in bot.say(50, "/start")
+    assert "tasdig‘ini kutmoqda" in bot.press(50, "menu:payments")
+    bot.press(ADMIN, buttons(request)[0]["callback_data"])
+    assert len(bot.repo.employees) == 6 and bot.repo.employees[4]["linked_member_id"] == "4"
+    assert bot.say(50, "/start").startswith("🌸 Assalomu alaykum!")
+    assert "Uchinchi Umida — 30-dekabr ✅" in bot.press(50, "menu:payments")
+
+
+def test_taken_employee_cannot_be_claimed_by_another_account(bot):
+    bot.repo.create_pending_member(66, "Uchinchi Umida", "1996-12-30")
+    bot.press(ADMIN, "admin:requests")
+    assert "topilmadi" in bot.last["text"] and not any(label.startswith("✅") for label in labels(bot.last))
+    assert "boshqa Telegram" in bot.press(ADMIN, "member:link:4:104")
+    assert bot.repo.employees[3]["linked_member_id"] == "3"
+    assert bot.repo.members[3]["is_active"] is False
+    bot.press(ADMIN, "member:reject:4")
+    assert bot.repo.members[3]["approval_status"] == "rejected"
+
+
+def test_approved_but_unlinked_member_keeps_access_and_is_listed_for_admin(bot):
+    member = bot.repo.create_pending_member(70, "Beshinchi", "1988-05-28")
+    bot.repo.update_member(member["id"], {"is_active": True, "approval_status": "approved"})
+    assert bot.say(70, "/start").startswith("🌸")
+    assert "administratorga" in bot.press(70, "menu:payments")
+    bot.press(ADMIN, "admin:people")
+    assert "⏳ Tasdiqlash kutilmoqda: 1" in labels(bot.last)
+
+
+# ----- admin: payments -----------------------------------------------------
+def test_admin_marks_cancels_and_edits_payment(bot):
+    event = bot.event_id(4)
+    assert "TO‘LOVNI BELGILASH" in bot.press(ADMIN, "adm:pl:mark")
+    assert "🎄 Dekabr — 2 ta" in labels(bot.last)
+    bot.press(ADMIN, "adm:pm:mark:2026:12")
+    assert buttons(bot.telegram.edits[-1])[1]["callback_data"] == f"adm:pe:mark:{event}"
+    text = bot.press(ADMIN, f"adm:pe:mark:{event}")
+    assert text.startswith("🎂 <b>Uchinchi Umida — 30-dekabr</b>\n\nAdminova Asal ✅\nBirinchi Barno ✅\nIkkinchi Intizor ❌\nUchinchi Umida 🎁")
+    bot.press(ADMIN, f"adm:pp:{event}:103")
+    assert "✅ Tasdiqlash" in labels(bot.telegram.edits[-1])
+    assert "Ikkinchi Intizor ✅" in bot.press(ADMIN, f"adm:ps:paid:{event}:103")
+    assert bot.repo.audit[-1]["amount"] == 101_000
+    assert "30-dekabr ✅" in bot.press(30, "menu:payments") and "30-dekabr ✅" in bot.press(30, "menu:history")
+    bot.press(ADMIN, f"adm:ps:paid:{event}:103")
+    assert len(bot.repo.audit) == 1  # double tap
+    assert "❌ To‘lovni bekor qilish" in (bot.press(ADMIN, f"adm:pp:{event}:103") and labels(bot.telegram.edits[-1]))
+    assert "Ikkinchi Intizor ❌" in bot.press(ADMIN, f"adm:ps:unpaid:{event}:103")
+    assert "30-dekabr ❌" in bot.press(30, "menu:payments")
+    bot.press(ADMIN, f"adm:pa:{event}:103")
+    assert "noto‘g‘ri" in bot.say(ADMIN, "abc")
+    assert "Ikkinchi Intizor ✅" in bot.say(ADMIN, "150 000")
+    assert bot.repo.audit[-1]["amount"] == 150_000
+
+
+def test_own_birthday_cannot_be_marked(bot):
+    event = bot.event_id(4)
+    for data in (f"adm:pp:{event}:104", f"adm:ps:paid:{event}:104", f"adm:pa:{event}:104"):
+        assert "Uchinchi Umida 🎁" in bot.press(ADMIN, data)
+    assert not bot.repo.audit and not bot.repo.states
+
+
+def test_monitoring_and_debtors(bot):
+    event = bot.event_id(4)
+    text = bot.press(ADMIN, f"adm:pe:mon:{event}")
+    assert "✅ To‘laganlar: 3\n❌ To‘lamaganlar: 2\n💰 Jami yig‘ilgan: 300 000 so‘m\n⏳ Qolgan summa: 202 000 so‘m" in text
+    assert bot.press(ADMIN, f"adm:pe:unp:{event}") == "🎂 <b>Uchinchi Umida — 30-dekabr</b>\n\nIkkinchi Intizor ❌\nBeshinchi Bahor ❌"
+    assert "Barcha xodimlar to‘lagan" in bot.press(ADMIN, f"adm:pe:unp:{bot.event_id(2)}")
+
+
+def test_invalid_admin_buttons_are_answered(bot):
+    for data in ("adm:pe:mark:99999", "adm:pe:bad:1", "adm:pm:mark", "adm:ps:paid:x:y", "adm:rem:2030:1", "adm:emp:1", "member:link:9:9", "payment:approve:9"):
+        assert "❌" in bot.press(ADMIN, data)
+
+
+def test_excel_report_layout(bot):
+    bot.press(ADMIN, "admin:excel")
+    _, name, content = bot.telegram.documents[0]
+    sheet = load_workbook(io.BytesIO(content)).active
+    assert name == "riax-birthday-2026-2027-2026-12-18.xlsx"
+    assert [sheet.cell(1, column).value for column in range(5, 11)] == ["Sentyabr", "Dekabr", None, "Yanvar", "May", None]
+    assert sheet.cell(2, 7).value == "Uchinchi Umida 30.12"
+    assert [sheet.cell(row, 2).value for row in range(3, 10)] == [name for name, _ in PEOPLE] + ["JAMI"]
+    assert [sheet.cell(row, 7).value for row in range(3, 10)] == [100_000, 100_000, None, "🎁", 100_000, None, "=SUM(G3:G8)"]
+
+
+def test_old_pending_receipt_can_still_be_approved(bot):
+    bot.repo.collections.append({"id": 1, "collection_year": 2026, "collection_month": 12})
+    bot.repo.receipts.append({"id": 5, "member_id": 2, "collection_id": 1, "amount": 101_000, "status": "pending", "birthday_ids": [104]})
+    assert "Uchinchi Umida — 30-dekabr" in bot.press(ADMIN, "admin:receipts")
+    bot.press(ADMIN, "payment:approve:5")
+    assert bot.repo.receipts[0]["status"] == "approved"
+    assert "30-dekabr ✅" in bot.press(30, "menu:payments")
+    assert "ko‘rib chiqilgan" in bot.press(ADMIN, "payment:reject:5")
+
+
+# ----- admin: participants and settings ------------------------------------
+def test_amount_change_keeps_existing_payments_and_past_events(bot):
+    bot.press(ADMIN, "admin:amount")
+    bot.say(ADMIN, "120 000")
+    required = {row["employee_id"]: row["required_amount"] for row in bot.repo.events}
+    assert required[102] == 101_000 and required[104] == required[105] == 120_000
+    assert {row["amount"] for row in bot.repo.event_payments} == {0, 100_000}
+    assert "30-dekabr ✅" in bot.press(ADMIN, "menu:payments")
+
+
+def test_people_management_never_duplicates(bot):
+    text = bot.press(ADMIN, "admin:people")
+    assert "6 nafar" in text and "1. Adminova Asal — 6-may 🟢" in text and "2. Birinchi Barno — 9-sentyabr ⚪️" in text
+    bot.press(ADMIN, "admin:add")
+    assert "mavjud" in bot.say(ADMIN, "Uchinchi Umida | 30.12.1996")
+    assert "qo‘shildi" in bot.say(ADMIN, "Yettinchi Yulduz | 01.02.1990")
+    assert bot.repo.employees[-1]["source_id"] == 7
+    bot.press(ADMIN, "adm:eedit:104")
+    bot.say(ADMIN, "Uchinchi Umida Olim qizi | 29.12.1996")
+    assert "29-dekabr" in bot.press(30, "menu:payments")
+    bot.press(ADMIN, "adm:eask:unlink:104")
+    assert bot.repo.employees[3]["linked_member_id"]
+    bot.press(ADMIN, "adm:eset:unlink:104")
+    assert bot.repo.employees[3]["linked_member_id"] is None
+    assert "ishtirok etasizmi" in bot.say(40, "/start")
+    bot.press(ADMIN, "adm:eset:off:103")
+    assert "to‘xtatilgan" in bot.say(30, "/start")
+    assert "Ikkinchi Intizor" in bot.press(ADMIN, "menu:history")  # a past birthday stays in the history
+
+
+def test_settings_and_remaining_admin_screens(bot):
+    assert "101 000 so‘m" in bot.press(ADMIN, "admin:settings")
+    bot.press(ADMIN, "adm:auto:0")
+    assert bot.repo.settings["automation_enabled"] is False
+    bot.press(ADMIN, "admin:card")
+    bot.say(ADMIN, "1234 5678 1234 5678")
+    assert bot.repo.settings["payment_card"] == {"number": "1234567812345678"}
+    assert "✅ Webhook" in bot.press(ADMIN, "admin:diag")
+    assert "Xodimni tanlang" in bot.press(ADMIN, "admin:edit")
+    bot.press(ADMIN, "admin:amount")
+    bot.press(ADMIN, "admin:panel")
+    assert bot.say(ADMIN, "5000").startswith("🌸")  # a pressed button cancels the input
+    assert bot.repo.settings["default_amount"] == 101_000
+
+
+# ----- reminders -----------------------------------------------------------
+def run(bot, *moment):
+    bot.telegram.messages.clear()
+    result = bot.service.reminders.run(datetime(*moment, 9, 0, tzinfo=bot.settings.timezone))
+    return result, {row["chat_id"]: row["text"] for row in bot.telegram.messages}
+
+
+def test_reminder_on_15th_covers_unpaid_birthdays_of_this_month_once(bot):
+    result, sent = run(bot, 2026, 12, 15)
+    # The administrator and employee 4 owe nothing in December.
+    assert set(sent) == {30} and result["sent"] == 1
+    assert sent[30] == (
+        "🌸 <b>RIAX BIRTHDAY</b>\n\n🎄 <b>Dekabr oyida to‘lov qilinadigan 1 ta tug‘ilgan kun:</b>\n\n"
+        "🎂 1. Uchinchi Umida — 30-dekabr\n\n💰 Har bir tug‘ilgan kun uchun: 101 000 so‘m.\n\n"
+        "💳 To‘lovlar faqat karta orqali qabul qilinadi.\n\n<b>Karta raqami:</b>\n\n<code>5614688706098539</code>"
+    )
+    result, sent = run(bot, 2026, 12, 15)
+    assert result["duplicate"] and not sent
+
+
+def test_reminder_on_28th_covers_next_month_across_the_year(bot):
+    _, sent = run(bot, 2026, 12, 28)
+    assert set(sent) == {30}  # 1 and 4 prepaid January
+    assert "❄️ <b>Yanvar oyida 1 ta tug‘ilgan kun:</b>" in sent[30]
+
+
+def test_reminder_opens_next_period_in_august(bot):
+    _, sent = run(bot, 2027, 8, 28)
+    assert set(sent) == {ADMIN, 30, 40} and "Sentyabr oyida 1 ta" in sent[30]
+
+
+def test_no_reminder_on_other_days_empty_months_or_when_disabled(bot):
+    for moment in ((2026, 12, 1), (2026, 12, 14), (2026, 12, 16), (2027, 6, 15), (2027, 1, 28)):
+        assert run(bot, *moment)[1] == {}
+    bot.repo.settings["automation_enabled"] = False
+    assert run(bot, 2026, 12, 15)[1] == {}
+
+
+def test_blocked_user_does_not_stop_the_others(bot):
+    bot.telegram.blocked.add(30)
+    result, sent = run(bot, 2027, 5, 15)
+    assert result["failed"] == 1 and set(sent) == {ADMIN, 40}
+    assert "28-may" in sent[ADMIN] and "6-may" not in sent[ADMIN]
+
+
+def test_manual_reminder_needs_confirmation(bot):
+    bot.press(ADMIN, "admin:remind")
+    assert labels(bot.last)[:2] == ["🎄 Dekabr", "❄️ Yanvar"]
+    assert "1 nafar" in bot.press(ADMIN, "adm:rem:2026:12")
+    assert all(row["chat_id"] == ADMIN for row in bot.telegram.messages)
+    assert "Yuborildi: 1" in bot.press(ADMIN, "adm:remok:2026:12")
+    assert any(row["chat_id"] == 30 for row in bot.telegram.messages)
+
+
+def test_cron_schedule_is_0900_tashkent():
+    crons = json.loads((pathlib.Path(__file__).parent.parent / "vercel.json").read_text(encoding="utf-8"))["crons"]
+    assert crons == [{"path": "/api/reminder", "schedule": "0 4 15,28 * *"}]
+    assert datetime.fromisoformat("2026-12-15T04:00:00+00:00").astimezone(Settings("", "", "", 1, "", "").timezone).hour == 9
+
+
+# ----- HTTP layer and infrastructure ---------------------------------------
+def client_for(bot, repo=None):
+    return TestClient(create_app(bot.settings, repo or bot.repo, bot.telegram))
+
+
+SECRET = {"X-Telegram-Bot-Api-Secret-Token": "webhook"}
+
+
+def test_webhook_and_cron_require_secrets(bot):
+    client = client_for(bot)
     assert client.get("/").status_code == 200
     assert client.get("/api/webhook").text == "RIAX Birthday Bot is running"
     assert client.post("/api/webhook", json={"update_id": 1}).status_code == 403
-    assert client.post("/api/webhook", headers={"X-Telegram-Bot-Api-Secret-Token": "webhook"}, json={"update_id": 1}).status_code == 200
+    assert client.post("/api/webhook", headers=SECRET, json={"update_id": 1}).status_code == 200
+    assert client.post("/api/webhook", headers=SECRET, content=b"").status_code == 400
+    assert client.post("/api/webhook", headers=SECRET, json=[]).status_code == 400
+    assert client.post("/api/webhook", headers=SECRET, json={"update_id": 7, "message": {}}).status_code == 200
+    assert 7 not in bot.repo.updates
     assert client.get("/api/reminder").status_code == 401
     assert client.get("/api/reminder", headers={"Authorization": "Bearer cron"}).status_code == 200
+    commands = [row["command"] for row in bot.telegram.commands[0]["commands"]]
+    assert "profile" not in commands and "admin" not in commands
 
 
-def test_webhook_rejects_invalid_json_and_ignores_malformed_updates():
-    settings, repo, telegram, _ = make_runtime()
-    client = TestClient(create_app(settings, repo, telegram))
-    headers = {"X-Telegram-Bot-Api-Secret-Token": "webhook"}
-    assert client.post("/api/webhook", headers=headers, content=b"").status_code == 400
-    assert client.post("/api/webhook", headers=headers, json=[]).status_code == 400
-    response = client.post(
-        "/api/webhook",
-        headers=headers,
-        json={"update_id": 7, "message": {}},
-    )
-    assert response.status_code == 200
-    assert 7 not in repo.updates
-    assert telegram.messages == []
+def test_database_failure_shows_notice(bot):
+    def unavailable(_):
+        raise DatabaseError("down", 503)
 
-
-def test_supabase_failure_returns_visible_uzbek_notice_without_authorizing_user():
-    settings, _, telegram, _ = make_runtime()
-
-    class UnavailableRepository(FakeRepository):
-        def claim_update(self, update_id):
-            raise DatabaseError("Supabase POST processed_updates failed (503)", 503)
-
-    client = TestClient(create_app(settings, UnavailableRepository(), telegram))
-    response = client.post(
-        "/api/webhook",
-        headers={"X-Telegram-Bot-Api-Secret-Token": "webhook"},
-        json=message(8, 10, "/start"),
-    )
-    assert response.status_code == 200
+    bot.repo.claim_update = unavailable
+    body = {"update_id": 8, "message": {"message_id": 1, "from": {"id": 30}, "chat": {"id": 30}, "text": "/start"}}
+    response = client_for(bot).post("/api/webhook", headers=SECRET, json=body)
     assert response.json() == {"ok": True, "degraded": True}
-    assert len(telegram.messages) == 1
-    assert "Xizmat vaqtincha mavjud emas" in telegram.messages[0]["text"]
-    assert "xush kelibsiz" not in telegram.messages[0]["text"]
+    assert "vaqtincha mavjud emas" in bot.last["text"]
 
 
-def test_registration_and_admin_approval():
-    _, repo, telegram, service = make_runtime()
-    service.process_update(message(1, 10, "/start"))
-    service.process_update(callback(2, 10, "register:yes"))
-    service.process_update(message(3, 10, "Madina Karimova"))
-    service.process_update(message(4, 10, "14.03.1992"))
-    assert len(repo.members) == 0
-    assert "Ma’lumotlaringizni tekshiring" in telegram.messages[-1]["text"]
-    service.process_update(callback(5, 10, "register:confirm"))
-    assert len(repo.members) == 1
-    assert repo.members[0]["is_active"] is False
-    service.process_update(callback(6, 999, f"member:approve:{repo.members[0]['id']}"))
-    assert repo.members[0]["is_active"] is True
-    assert any("tasdiqlandi" in item["text"] for item in telegram.messages)
-
-
-def test_birthday_calculation_handles_annual_recurrence_and_leap_day():
-    assert next_birthday(date(2000, 2, 29), date(2025, 3, 1)) == date(2026, 2, 28)
-    members = [{"full_name": "A", "birthday": "1990-12-20"}, {"full_name": "B", "birthday": "1990-12-18"}]
-    result = upcoming_members(members, date(2026, 12, 16))
-    assert [item[0]["full_name"] for item in result] == ["B", "A"]
-    assert result[0][2] == 2
-
-
-def test_all_commands_produce_real_responses():
-    _, repo, telegram, service = make_runtime()
-    member = approved_member(repo, birthday="1990-12-20")
-    repo.settings["payment_card"] = {"number": "8600 0000 0000 0000", "holder": "Test"}
-    repo.create_collection({"title": "Dekabr", "birthday_member_id": 99, "birthday_member_ids": [99], "amount": 100, "deadline": "2026-12-20", "reminder_date": "2026-12-16", "status": "active", "exclude_celebrants": True})
-    for index, command in enumerate(["/start", "/birthdays", "/payment", "/status", "/history", "/calendar", "/profile"], start=1):
-        service.process_update(message(index, 10, command))
-    all_text = "\n".join(item["text"] for item in telegram.messages)
-    assert "🌸🌷 <b>Assalomu alaykum!</b> 🌷🌸" in all_text
-    assert "OYIDAGI TUG‘ILGAN KUNLAR" in all_text
-    assert "Dekabr" in all_text
-    assert "TO‘LOVLAR TARIXI" in all_text
-    assert "MENING TO‘LOVLARIM" in all_text
-    assert "MENING MA’LUMOTLARIM" in all_text
-
-
-def test_no_registration_choice_keeps_user_inactive_and_restartable():
-    _, repo, telegram, service = make_runtime()
-    service.process_update(message(1, 10, "/start"))
-    service.process_update(callback(2, 10, "register:no"))
-    assert not repo.members
-    assert "E’tiboringiz uchun tashakkur" in telegram.messages[-1]["text"]
-    service.process_update(message(3, 10, "/start"))
-    assert "ishtirok etasizmi" in telegram.messages[-1]["text"]
-
-
-def test_period_boundaries_and_whole_soum_calculation():
-    assert period_for_day(15) == 1
-    assert period_for_day(16) == 2
-    assert collection_amount(0, 101_000) == 0
-    assert collection_amount(2, 101_000) == 202_000
-    assert collection_amount(4, 101_000) == 404_000
-    entries = [
-        {"full_name": "A", "birth_day": 15, "birth_month": 2, "is_active": True},
-        {"full_name": "B", "birth_day": 16, "birth_month": 2, "is_active": True},
-        {"full_name": "C", "birth_day": 29, "birth_month": 2, "is_active": True},
-    ]
-    assert [row["full_name"] for row in scheduled_entries(entries, 2028, 2, 1)] == ["A"]
-    assert [row["full_name"] for row in scheduled_entries(entries, 2028, 2, 2)] == ["B", "C"]
-
-
-def test_excel_schedule_import_parser_accepts_missing_year_without_inventing_it():
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.append(["F.I.Sh.", "Kun", "Oy"])
-    sheet.append(["Madina Karimova", 15, 5])
-    output = io.BytesIO()
-    workbook.save(output)
-    rows = parse_schedule_xlsx(output.getvalue())
-    assert rows[0]["birth_day"] == 15
-    assert rows[0]["birth_month"] == 5
-    assert rows[0]["birth_year"] is None
-
-
-def test_automatic_collections_only_on_15_and_28_and_skip_empty_period():
-    settings, repo, _, service = make_runtime()
-    approved_member(repo, 10, "1990-01-08")
-    repo.settings.update({"automation_enabled": True, "default_amount": 101_000})
-    first = service.reminders.ensure_period_collection(date(2027, 1, 15))
-    assert first and first["amount"] == 101_000 and first["collection_period"] == 1
-    assert service.reminders.ensure_period_collection(date(2027, 1, 16)) is None
-    assert service.reminders.ensure_period_collection(date(2027, 1, 28)) is None
-
-
-def test_receipt_submission_and_approval_rejection():
-    _, repo, telegram, service = make_runtime()
-    member = approved_member(repo)
-    collection = repo.create_collection({"title": "May", "birthday_member_id": 50, "birthday_member_ids": [50], "amount": 100, "deadline": "2026-05-10", "reminder_date": "2026-05-01", "status": "active", "exclude_celebrants": True})
-    service.process_update(callback(1, 10, f"pay:receipt:{collection['id']}"))
-    service.process_update(callback(2, 10, f"pay:confirm:{collection['id']}:all"))
-    service.process_update(message(3, 10, photo=[{"file_id": "small"}, {"file_id": "large"}]))
-    assert repo.payments[0]["receipt_file_id"] == "large"
-    assert telegram.copies == [(999, 10, 3)]
-    payment_id = repo.payments[0]["id"]
-    service.process_update(callback(4, 999, f"payment:approve:{payment_id}"))
-    assert repo.payments[0]["status"] == "approved"
-    second_collection = repo.create_collection({"title": "Iyun", "birthday_member_id": 51, "birthday_member_ids": [51], "amount": 100, "deadline": "2026-06-10", "reminder_date": "2026-06-01", "status": "active", "exclude_celebrants": True})
-    service.process_update(callback(5, 10, f"pay:receipt:{second_collection['id']}"))
-    service.process_update(callback(6, 10, f"pay:confirm:{second_collection['id']}:all"))
-    service.process_update(message(7, 10, document={"file_id": "pdf", "mime_type": "application/pdf"}))
-    rejected_id = repo.payments[-1]["id"]
-    service.process_update(callback(8, 999, f"payment:reject:{rejected_id}"))
-    assert repo.payments[-1]["status"] == "pending"
-    service.process_update(message(9, 999, "Chekdagi summa ko‘rinmayapti"))
-    assert repo.payments[-1]["status"] == "rejected"
-    assert repo.payments[-1]["rejection_reason"] == "Chekdagi summa ko‘rinmayapti"
-    assert "Qayta chek yuborish" in telegram.messages[-2]["reply_markup"]["inline_keyboard"][0][0]["text"]
-
-
-def test_individual_and_combined_receipts_update_only_selected_birthdays():
-    _, repo, telegram, service = make_runtime()
-    member = approved_member(repo, birthday="1990-05-30")
-    first = {"id": repo._id("birthday"), "full_name": "Birinchi Xodim", "birth_day": 8, "birth_month": 5, "linked_member_id": None, "is_active": True}
-    second = {"id": repo._id("birthday"), "full_name": "Ikkinchi Xodim", "birth_day": 12, "birth_month": 5, "linked_member_id": None, "is_active": True}
-    repo.birthdays.extend([first, second])
-    collection = repo.create_collection({
-        "title": "May 1–15", "birthday_entry_ids": [first["id"], second["id"]],
-        "birthday_count": 2, "unit_amount": 101_000, "amount": 202_000,
-        "deadline": "2027-05-15", "status": "active", "exclude_celebrants": False,
-    })
-
-    service.process_update(callback(1, 10, f"pay:receipt:{collection['id']}"))
-    service.process_update(callback(2, 10, f"pay:scope:{collection['id']}:{first['id']}"))
-    service.process_update(callback(3, 10, f"pay:confirm:{collection['id']}:{first['id']}"))
-    service.process_update(message(4, 10, photo=[{"file_id": "first"}]))
-    service.process_update(callback(5, 999, f"payment:approve:{repo.payments[-1]['id']}"))
-    statuses, approved, pending, _ = service._payment_breakdown(member, collection)
-    assert statuses[str(first["id"])] == "approved"
-    assert statuses[str(second["id"])] == "unpaid"
-    assert approved == 101_000 and pending == 0
-
-    service.process_update(callback(6, 10, f"pay:receipt:{collection['id']}"))
-    service.process_update(callback(7, 10, f"pay:scope:{collection['id']}:all"))
-    service.process_update(callback(8, 10, f"pay:confirm:{collection['id']}:all"))
-    service.process_update(message(9, 10, photo=[{"file_id": "remaining"}]))
-    assert repo.payments[-1]["amount"] == 101_000
-    assert repo.payments[-1]["birthday_ids"] == [str(second["id"])]
-    service.process_update(callback(10, 999, f"payment:approve:{repo.payments[-1]['id']}"))
-    statuses, approved, _, _ = service._payment_breakdown(member, collection)
-    assert set(statuses.values()) == {"approved"}
-    assert approved == 202_000
-
-
-def test_history_is_private_and_filtered_to_member():
-    _, repo, telegram, service = make_runtime()
-    member = approved_member(repo)
-    other = repo.create_pending_member(11, "Other User", "1990-01-01")
-    repo.update_member(other["id"], {"is_active": True})
-    collection = repo.create_collection({"title": "Private Collection", "status": "closed"})
-    repo.payments.extend([
-        {"id": 1, "member_id": member["id"], "collection_id": collection["id"], "amount": 100, "status": "approved", "paid_at": datetime.now().isoformat()},
-        {"id": 2, "member_id": other["id"], "collection_id": collection["id"], "amount": 999, "status": "approved", "paid_at": datetime.now().isoformat()},
-    ])
-    service.process_update(message(1, 10, "/history"))
-    service.process_update(callback(2, 10, f"history:year:{datetime.now().year}"))
-    service.process_update(callback(3, 10, f"history:month:{datetime.now().year}:{datetime.now().month}"))
-    assert "100 so‘m" in telegram.messages[-1]["text"]
-    assert "999 so‘m" not in telegram.messages[-1]["text"]
-
-
-def test_admin_authorization_and_monthly_schedule():
-    _, repo, telegram, service = make_runtime()
-    approved_member(repo)
-    service.process_update(callback(1, 10, "admin:panel"))
-    assert "ruxsati" in telegram.messages[-1]["text"]
-    service.process_update(callback(2, 999, "admin:schedule"))
-    service.process_update(message(3, 999, "5,20"))
-    assert repo.settings["monthly_collection_days"] == [5, 20]
-
-
-def test_scheduled_reminder_is_deduplicated_and_skips_paid_member():
-    settings, repo, telegram, service = make_runtime()
-    first = approved_member(repo, 10)
-    second = approved_member(repo, 11)
-    birthday = {"id": repo._id("birthday"), "full_name": "Dekabr Xodim", "birth_day": 5, "birth_month": 12, "linked_member_id": None, "is_active": True}
-    repo.birthdays.append(birthday)
-    collection = repo.create_collection({"title": "Yig‘im", "birthday_entry_ids": [birthday["id"]], "birthday_count": 1, "unit_amount": 101_000, "amount": 101_000, "collection_year": 2026, "collection_month": 12, "collection_period": 1, "deadline": "2026-12-15", "reminder_date": "2026-12-15", "status": "active", "exclude_celebrants": True, "notification_scope": "private", "automated": True, "test_mode": False})
-    repo.payments.append({"id": 1, "member_id": first["id"], "collection_id": collection["id"], "amount": 101_000, "status": "approved", "paid_at": "2026-12-14"})
-    repo.payment_birthdays.append({"payment_id": 1, "birthday_id": birthday["id"], "amount": 101_000})
-    now = datetime(2026, 12, 15, 9, 0, tzinfo=settings.timezone)
-    result1 = service.reminders.run(now)
-    result2 = service.reminders.run(now)
-    assert result1["sent"] == 1
-    assert result2["sent"] == 0
-    assert any(item["chat_id"] == second["telegram_id"] for item in telegram.messages)
-
-
-def test_additional_reminder_previews_count_and_excludes_pending_receipts():
-    _, repo, telegram, service = make_runtime()
-    unpaid = approved_member(repo, 10)
-    pending = approved_member(repo, 11)
-    collection = repo.create_collection({
-        "title": "May yig‘imi", "amount": 101_000, "unit_amount": 101_000,
-        "birthday_count": 1, "deadline": "2027-05-15", "status": "active",
-    })
-    repo.save_receipt(pending["id"], collection["id"], 101_000, "pending")
-    service.process_update(callback(1, 999, f"collection:unpaid:{collection['id']}"))
-    assert "1 nafar" in telegram.messages[-1]["text"]
-    service.process_update(callback(2, 999, f"collection:unpaidconfirm:{collection['id']}"))
-    reminder_chats = [item["chat_id"] for item in telegram.messages if "Qolgan to‘lov" in item["text"]]
-    assert reminder_chats == [unpaid["telegram_id"]]
-
-
-def test_excel_export():
-    _, repo, telegram, service = make_runtime()
-    approved_member(repo)
-    service.process_update(callback(1, 999, "admin:excel"))
-    service.process_update(callback(2, 999, "adm:xls:all"))
-    assert telegram.documents and telegram.documents[0][1].endswith(".xlsx")
-
-
-def test_excel_report_contains_all_required_report_sections():
-    from riax_bot.reports import build_admin_report
-
-    _, repo, _, _ = make_runtime()
-    approved_member(repo)
-    content = build_admin_report(repo, date(2027, 5, 1))
-    workbook = load_workbook(io.BytesIO(content), data_only=False)
-    assert {
-        "Yillik jadval",
-        "May 2027",
-        "Yillik to‘lovlar 2027",
-        "To‘laganlar",
-        "To‘lamaganlar",
-        "Xabarlar hisoboti",
-    } <= set(workbook.sheetnames)
-
-
-def test_duplicate_update_processed_once():
-    _, repo, telegram, service = make_runtime()
-    approved_member(repo)
-    update = message(1, 10, "/start")
-    service.process_update(update)
-    service.process_update(update)
-    assert len(telegram.messages) == 1
-
-
-def test_failed_update_is_released_and_can_be_retried():
-    settings, repo, _, _ = make_runtime()
-    approved_member(repo)
-
-    class FailOnceTelegram(FakeTelegram):
-        def __init__(self):
-            super().__init__()
-            self.attempts = 0
-
-        def send_message(self, chat_id, text, reply_markup=None, parse_mode="HTML"):
-            self.attempts += 1
-            if self.attempts == 1:
-                raise TelegramError("Telegram sendMessage so‘rovi bajarilmadi")
-            return super().send_message(chat_id, text, reply_markup, parse_mode)
-
-    telegram = FailOnceTelegram()
-    service = BotService(settings, repo, telegram)
-    update = message(9, 10, "/start")
+def test_duplicate_update_is_processed_once_and_failed_one_is_retried(bot):
+    body = {"update_id": 900, "message": {"message_id": 1, "from": {"id": 30}, "chat": {"id": 30}, "text": "/start"}}
+    bot.telegram.blocked.add(30)
     with pytest.raises(TelegramError):
-        service.process_update(update)
-    assert 9 not in repo.updates
-    service.process_update(update)
-    assert telegram.attempts == 2
-    assert len(telegram.messages) == 1
+        bot.service.process_update(body)
+    bot.telegram.blocked.clear()
+    bot.service.process_update(body)
+    bot.service.process_update(body)
+    assert len(bot.telegram.messages) == 1
 
 
-def test_start_survives_conversation_state_cleanup_failure_for_approved_member():
-    settings, repo, telegram, _ = make_runtime()
-    approved_member(repo)
-
-    def unavailable_clear_state(_telegram_id):
-        raise DatabaseError("Supabase DELETE conversation_states failed (404)", 404)
-
-    repo.clear_state = unavailable_clear_state
-    BotService(settings, repo, telegram).process_update(message(10, 10, "/start"))
-    assert telegram.messages[-1]["text"] == (
-        "🌸🌷 <b>Assalomu alaykum!</b> 🌷🌸\n\n👇 Kerakli bo‘limni tanlang:"
-    )
-    labels = [button["text"] for row in telegram.messages[-1]["reply_markup"]["inline_keyboard"] for button in row]
-    assert "📅 Barcha tug‘ilgan kunlar" in labels
+def test_groups_are_ignored(bot):
+    bot._process({"message": {"message_id": 1, "from": {"id": ADMIN}, "chat": {"id": -5, "type": "group"}, "text": "/admin"}})
+    assert not bot.telegram.messages
 
 
-def test_telegram_send_message_payload_and_sanitized_network_error():
-    class Response:
-        ok = True
-        status_code = 200
+def test_long_messages_are_split_on_lines():
+    text = "\n".join(f"<b>{index}</b> " + "x" * 90 for index in range(120))
+    parts = split_message(text)
+    assert len(parts) > 1 and all(len(part) <= 4096 for part in parts) and "\n".join(parts) == text
 
-        @staticmethod
-        def json():
-            return {"ok": True, "result": {"message_id": 1}}
 
-    class Session:
-        def __init__(self):
-            self.calls = []
+def test_settings_accept_both_supabase_key_names(monkeypatch):
+    for name in ("BOT_TOKEN", "SUPABASE_URL", "CRON_SECRET", "WEBHOOK_SECRET"):
+        monkeypatch.setenv(name, "x")
+    monkeypatch.setenv("ADMIN_ID", "5")
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "role")
+    assert Settings.from_env().supabase_key == "role"
 
-        def post(self, url, json, timeout):
-            self.calls.append((url, json, timeout))
-            return Response()
 
-    client = TelegramClient("secret-token")
-    client.session = Session()
-    result = client.send_message(10, "Salom", {"keyboard": [["Test"]]})
-    assert result["ok"] is True
-    _, payload, timeout = client.session.calls[0]
-    assert payload["chat_id"] == 10
-    assert payload["text"] == "Salom"
-    assert payload["reply_markup"] == {"keyboard": [["Test"]]}
-    assert timeout == 15
+class RecordingSession:
+    def __init__(self, *responses):
+        self.calls, self.responses = [], list(responses)
 
+    def request(self, method, url, headers, params, json, timeout):
+        self.calls.append((method, url.rsplit("/v1/", 1)[1], params, json, headers))
+        data = self.responses.pop(0)
+
+        class Response:
+            ok, status_code, content = True, 200, b"x"
+
+            @staticmethod
+            def json():
+                return data
+
+        return Response()
+
+
+def test_repository_requests():
+    session = RecordingSession([{"id": index} for index in range(500)], [{"id": 501}], [], [{"id": 1}], {"status": "paid"})
+    repo = SupabaseRepository("https://example.supabase.co", "a.b.c", session)
+    assert repo.headers["Authorization"] == "Bearer a.b.c"
+    assert "Authorization" not in SupabaseRepository("https://example.supabase.co", "sb_secret_x").headers
+    assert len(repo.list_event_payments([1, 2])) == 501
+    assert [call[2]["offset"] for call in session.calls] == ["0", "500"]
+    assert session.calls[0][2]["birthday_event_id"] == "in.(1,2)"
+    assert repo.link_employee(5, 7) is False  # nobody free matched
+    assert session.calls[2][2] == {"id": "eq.5", "linked_member_id": "is.null"}
+    repo.create_events([{"employee_id": 1}])
+    assert session.calls[3][2] == {"on_conflict": "employee_id,accounting_period"} and "ignore-duplicates" in session.calls[3][4]["Prefer"]
+    repo.set_payment(1, 2, 3, "paid", 101_000)
+    assert session.calls[4][1] == "rpc/set_birthday_payment"
+
+
+def test_telegram_errors_never_contain_the_token():
     class FailedSession:
         @staticmethod
         def post(url, json, timeout):
             raise requests.ConnectionError(f"failed to connect to {url}")
 
+    client = TelegramClient("secret-token")
     client.session = FailedSession()
-    with pytest.raises(TelegramError) as exc_info:
+    with pytest.raises(TelegramError) as error:
         client.send_message(10, "Salom")
-    assert "secret-token" not in str(exc_info.value)
-
-
-def test_supabase_headers_support_legacy_jwt_and_new_api_keys():
-    legacy_key = "header.payload.signature"
-    legacy = SupabaseRepository("https://example.supabase.co", legacy_key)
-    assert legacy.headers["apikey"] == legacy_key
-    assert legacy.headers["Authorization"] == f"Bearer {legacy_key}"
-
-    new_key = "sb_secret_test-placeholder"
-    modern = SupabaseRepository("https://example.supabase.co", new_key)
-    assert modern.headers["apikey"] == new_key
-    assert "Authorization" not in modern.headers
-
-
-def test_admin_creates_edits_closes_and_activates_collection():
-    _, repo, telegram, service = make_runtime()
-    celebrant = approved_member(repo)
-    repo.settings["follow_up_offsets"] = [2, 5]
-    service.process_update(callback(1, 999, "admin:new_collection"))
-    service.process_update(
-        message(2, 999, f"Mart yig‘imi | {celebrant['id']} | 150000 | 2027-03-20 | 2027-03-10")
-    )
-    collection = repo.collections[0]
-    assert collection["status"] == "active"
-    assert collection["follow_up_dates"] == ["2027-03-12", "2027-03-15"]
-    service.process_update(callback(3, 999, f"collection:edit:{collection['id']}"))
-    service.process_update(
-        message(4, 999, f"Yangilangan | {celebrant['id']} | 175000 | 2027-03-22 | 2027-03-11")
-    )
-    assert collection["title"] == "Yangilangan"
-    service.process_update(callback(5, 999, f"collection:close:{collection['id']}"))
-    assert collection["status"] == "closed"
-    service.process_update(callback(6, 999, f"collection:activate:{collection['id']}"))
-    assert collection["status"] == "active"
-
-
-def test_birthday_greeting_is_deduplicated():
-    settings, repo, telegram, service = make_runtime()
-    approved_member(repo, birthday="1990-12-16")
-    repo.settings["birthday_greetings_enabled"] = True
-    repo.settings["birthday_private_enabled"] = True
-    today = datetime(2026, 12, 16, 9, 0, tzinfo=settings.timezone)
-    assert service.reminders.send_birthday_greetings(today.date()) == 1
-    assert service.reminders.send_birthday_greetings(today.date()) == 0
-
-
-def test_private_excel_import_reads_exact_25_rows_and_ignores_total_row(tmp_path):
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "2026-2027"
-    sheet.cell(1, 2, "Professor o‘qituvchining F.I.Sh.")
-    sheet.cell(1, 3, "oyi")
-    sheet.cell(1, 4, "yili")
-    people = [(f"Familiya{index:02d} Ism{index:02d}", (index % 28) + 1, (index % 12) + 1) for index in range(1, 26)]
-    for column, (_, day, month) in enumerate(people, start=5):
-        event_index = column - 4
-        sheet.cell(2, column, f"Ism{event_index:02d} opa {day:02d}.{month:02d}")
-    for index, (name, day, month) in enumerate(people, start=3):
-        sheet.cell(index, 2, name)
-        sheet.cell(index, 3, f"{day:02d}.{month:02d}.")
-        sheet.cell(index, 4, 1980 + (index % 20))
-        sheet.cell(index, 5, 100)
-        if index == 3:
-            sheet.cell(index, 6, "*")
-    sheet.cell(28, 5, 2400)  # aggregate row: must never become a payment
-    path = tmp_path / "private.xlsx"
-    workbook.save(path)
-    rows = read_private_workbook(path)
-    assert len(rows) == 25
-    assert sum(value == "paid" for row in rows for value in row.payments) == 25
-    assert sum(value == "exempt" for row in rows for value in row.payments) == 1
-    sql = build_private_import_sql(path)
-    assert "on conflict (import_key)" in sql
-    assert "where public.payments.status is distinct from 'approved'" in sql
-    assert "employee:" not in sql
-    assert "x.linked_member_id::bigint" in sql
-    assert "243" not in sql  # the aggregate row is never serialized
-
-
-def test_historical_100k_payment_is_fully_paid_under_new_101k_tariff():
-    _, repo, _, service = make_runtime()
-    member = approved_member(repo, birthday="1990-06-01")
-    event = {"id": repo._id("birthday"), "full_name": "Tarixiy Xodim", "birth_day": 5, "birth_month": 12, "linked_member_id": None, "is_active": True}
-    repo.birthdays.append(event)
-    collection = repo.create_collection({
-        "title": "Dekabr", "birthday_entry_ids": [event["id"]], "unit_amount": 101_000,
-        "collection_year": 2026, "collection_month": 12, "collection_period": 1,
-        "reminder_date": "2026-12-15", "status": "closed", "exclude_celebrants": True,
-    })
-    payment = {"id": repo._id("payment"), "member_id": member["id"], "collection_id": collection["id"], "amount": 100_000, "status": "approved", "source": "excel"}
-    repo.payments.append(payment)
-    repo.payment_birthdays.append({"payment_id": payment["id"], "birthday_id": event["id"], "amount": 100_000})
-    view = Ledger(repo, date(2026, 12, 18)).breakdown(member, collection)
-    assert view["expected"] == 100_000
-    assert view["approved"] == 100_000
-    assert view["status"] == "paid"
-
-
-def test_monthly_information_excludes_own_birthday_and_has_copy_text():
-    settings, repo, _, service = make_runtime()
-    member = approved_member(repo, birthday="1990-12-20")
-    other = {"id": repo._id("birthday"), "full_name": "Boshqa Xodim", "birth_day": 30, "birth_month": 12, "linked_member_id": None, "is_active": True}
-    repo.birthdays.append(other)
-    today = date(2026, 12, 1)
-    text = service.reminders.monthly_information_text(member, today)
-    assert "2 nafar" in text
-    assert "101 000 so‘m" in text
-    assert "Sizning ushbu oy uchun jami to‘lovingiz: <b>101 000 so‘m</b>" in text
-    assert "To‘lovlar faqat karta orqali qabul qilinadi" in text
-    copy_button = service.reminders.information_keyboard()["inline_keyboard"][1][0]
-    assert copy_button["copy_text"]["text"] == "5614688706098539"
-
-
-def test_fixed_cron_does_not_send_payment_reminders_on_other_days():
-    settings, repo, telegram, service = make_runtime()
-    approved_member(repo, birthday="1990-12-20")
-    ordinary = datetime(2026, 12, 14, 9, 0, tzinfo=settings.timezone)
-    result = service.reminders.run(ordinary)
-    assert result["sent"] == 0
-    assert telegram.messages == []
+    assert "secret-token" not in str(error.value)

@@ -34,6 +34,8 @@ class Settings:
             "WEBHOOK_SECRET",
         )
         values = {name: os.getenv(name, "").strip() for name in names}
+        # SUPABASE_KEY is the existing name; the explicit one is accepted too.
+        values["SUPABASE_KEY"] = values["SUPABASE_KEY"] or os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
         missing = [name for name, value in values.items() if not value]
         if missing:
             raise ConfigurationError(

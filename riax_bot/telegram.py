@@ -109,6 +109,24 @@ class TelegramClient:
             payload["reply_markup"] = reply_markup
         return self._call("sendMessage", payload)
 
+    def edit_message(
+        self, chat_id: int | str, message_id: int, text: str, reply_markup: dict[str, Any] | None = None
+    ) -> None:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        try:
+            self._call("editMessageText", payload)
+        except TelegramError as exc:
+            if "message is not modified" not in str(exc):
+                raise
+
     def answer_callback(self, callback_id: str, text: str = "") -> None:
         payload: dict[str, Any] = {"callback_query_id": callback_id}
         if text:

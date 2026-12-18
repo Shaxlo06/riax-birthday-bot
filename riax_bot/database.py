@@ -5,8 +5,6 @@ from typing import Any
 
 import requests
 
-from .billing import normalize_name
-
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -170,120 +168,38 @@ class SupabaseRepository:
             },
         )
 
-    def request_registration(
-        self, telegram_id: int, full_name: str, birthday: str
-    ) -> tuple[dict[str, Any], str]:
-        """Link an exact annual-calendar match, otherwise keep it for admin review."""
-        parsed = datetime.fromisoformat(birthday).date()
-        normalized = normalize_name(full_name)
-        matches = [
-            row
-            for row in self.list_birthday_entries(active_only=False)
-            if row.get("normalized_name") == normalized
-            and int(row.get("birth_day") or 0) == parsed.day
-            and int(row.get("birth_month") or 0) == parsed.month
-        ]
-        if len(matches) == 1 and matches[0].get("linked_member_id"):
-            existing = self.get_member(matches[0]["linked_member_id"])
-            if existing and not existing.get("telegram_id"):
-                updated = self.update_member(
-                    existing["id"],
-                    {
-                        "telegram_id": telegram_id,
-                        "full_name": full_name,
-                        "birthday": birthday,
-                        "is_active": False,
-                        "approval_status": "pending",
-                        "requested_at": utc_now(),
-                    },
-                )
-                return updated or existing, "linked"
-        member = self.create_pending_member(telegram_id, full_name, birthday)
-        if len(matches) == 1 and not matches[0].get("linked_member_id"):
-            self.link_birthday_entry(matches[0]["id"], member["id"])
-            return member, "linked"
-        return member, "ambiguous" if matches else "unmatched"
-
     def update_member(self, member_id: Any, values: dict[str, Any]) -> dict[str, Any] | None:
         return self._update("members", {"id": member_id}, {**values, "updated_at": utc_now()})
 
-    def sync_member_birthday(self, member: dict[str, Any], active: bool = True) -> dict[str, Any] | None:
-        """Keep exactly one annual-calendar row linked to an approved member.
+    # ----- employees (annual_birthdays rows that carry a source_id) ------
+    def list_employees(self) -> list[dict[str, Any]]:
+        """Active and former employees; merged duplicates have no source_id."""
+        return [row for row in self._select("annual_birthdays", order="id") if row.get("source_id") is not None]
 
-        Order: the row already linked to the member, then an unlinked row with the
-        same normalized name and day/month (for example from Excel), else a new row.
-        """
-        birthday = member.get("birthday")
+    def get_employee(self, employee_id: Any) -> dict[str, Any] | None:
+        row = self._first(self._select("annual_birthdays", {"id": employee_id}, limit=1))
+        return row if row and row.get("source_id") is not None else None
+
+    def create_employee(self, values: dict[str, Any]) -> dict[str, Any]:
+        numbers = [int(row["source_id"]) for row in self.list_employees()]
+        return self._insert("annual_birthdays", {**values, "source_id": max(numbers, default=0) + 1, "source": "manual"})
+
+    def update_employee(self, employee_id: Any, values: dict[str, Any]) -> dict[str, Any] | None:
+        return self._update("annual_birthdays", {"id": employee_id}, {**values, "updated_at": utc_now()})
+
+    def link_employee(self, employee_id: Any, member_id: Any) -> bool:
+        """Claim an employee for one Telegram member; False when already taken."""
         try:
-            parsed = datetime.fromisoformat(str(birthday)[:10]).date()
-        except ValueError:
-            return None
-        values = {
-            "full_name": str(member.get("full_name") or "").strip()[:150],
-            "normalized_name": normalize_name(str(member.get("full_name") or "")),
-            "birth_day": parsed.day,
-            "birth_month": parsed.month,
-            "birth_year": parsed.year,
-            "is_active": bool(active),
-            "updated_at": utc_now(),
-        }
-        member_key = str(member["id"])
-        linked = self._select("annual_birthdays", {"linked_member_id": member_key}, limit=1)
-        if linked:
-            try:
-                return self._update("annual_birthdays", {"id": linked[0]["id"]}, values)
-            except DatabaseError as exc:
-                if exc.status_code != 409:
-                    raise
-                # Same name/date row exists elsewhere: keep the name, update activity only.
-                return self._update(
-                    "annual_birthdays", {"id": linked[0]["id"]}, {"is_active": bool(active), "updated_at": utc_now()}
-                )
-        if not active:
-            return None
-        match = self._first(
-            self._select(
+            row = self._update(
                 "annual_birthdays",
-                {
-                    "normalized_name": values["normalized_name"],
-                    "birth_day": parsed.day,
-                    "birth_month": parsed.month,
-                },
-                limit=1,
+                {"id": employee_id, "linked_member_id": None},
+                {"linked_member_id": str(member_id), "updated_at": utc_now()},
             )
-        )
-        if match and not match.get("linked_member_id"):
-            return self._update(
-                "annual_birthdays", {"id": match["id"]}, {**values, "linked_member_id": member_key}
-            )
-        if match:
-            return None
-        return self._insert(
-            "annual_birthdays", {**values, "linked_member_id": member_key, "source": "registration"}
-        )
-
-    def release_member_birthday(self, member_id: Any, deactivate: bool) -> None:
-        """Rejected: unlink Excel rows, hide registration rows. Deactivated: hide all."""
-        for row in self._select("annual_birthdays", {"linked_member_id": str(member_id)}):
-            if deactivate or row.get("source") != "excel":
-                self._update("annual_birthdays", {"id": row["id"]}, {"is_active": False, "updated_at": utc_now()})
-            else:
-                self._update("annual_birthdays", {"id": row["id"]}, {"linked_member_id": None, "updated_at": utc_now()})
-
-    def link_member_entry(self, member_id: Any, birthday_id: Any) -> dict[str, Any] | None:
-        linked = self._update(
-            "annual_birthdays",
-            {"id": birthday_id},
-            {"linked_member_id": str(member_id), "is_active": True, "updated_at": utc_now()},
-        )
-        # Excel history is imported before every employee necessarily has a
-        # Telegram account. Claim that private history only after admin linking.
-        self._update(
-            "payments",
-            {"payer_birthday_id": birthday_id, "member_id": None},
-            {"member_id": member_id},
-        )
-        return linked
+        except DatabaseError as exc:
+            if exc.status_code == 409:
+                return False
+            raise
+        return row is not None
 
     def get_state(self, telegram_id: int) -> dict[str, Any] | None:
         return self._first(
@@ -330,207 +246,88 @@ class SupabaseRepository:
             "bot_settings", {"key": key, "value": value, "updated_at": utc_now()}, "key"
         )
 
-    def list_birthday_entries(self, active_only: bool = True) -> list[dict[str, Any]]:
-        filters = {"is_active": True} if active_only else None
-        return self._select("annual_birthdays", filters, order="birth_month")
+    # ----- birthday events and payments ---------------------------------
+    def list_events(self, accounting_period: str) -> list[dict[str, Any]]:
+        return self._select("birthday_events", {"accounting_period": accounting_period}, order="event_date")
 
-    def get_birthday_entry(self, birthday_id: Any) -> dict[str, Any] | None:
-        return self._first(self._select("annual_birthdays", {"id": birthday_id}, limit=1))
+    def get_event(self, event_id: Any) -> dict[str, Any] | None:
+        return self._first(self._select("birthday_events", {"id": event_id}, limit=1))
 
-    def link_birthday_entry(self, birthday_id: Any, member_id: Any) -> None:
+    def create_events(self, rows: list[dict[str, Any]]) -> None:
+        self._request(
+            "POST",
+            "birthday_events",
+            params={"on_conflict": "employee_id,accounting_period"},
+            payload=rows,
+            prefer="resolution=ignore-duplicates,return=minimal",
+        )
+
+    def update_event_date(self, employee_id: Any, accounting_period: str, event_date: str) -> None:
         self._update(
-            "annual_birthdays",
-            {"id": birthday_id},
-            {"linked_member_id": str(member_id), "updated_at": utc_now()},
+            "birthday_events",
+            {"employee_id": employee_id, "accounting_period": accounting_period},
+            {"event_date": event_date},
         )
 
-    def import_birthday_entries(
-        self, rows: list[dict[str, Any]], file_name: str, imported_by: int
-    ) -> dict[str, int]:
-        created = updated = 0
-        for row in rows:
-            filters = {
-                "normalized_name": row["normalized_name"],
-                "birth_day": row["birth_day"],
-                "birth_month": row["birth_month"],
-            }
-            existing = self._first(self._select("annual_birthdays", filters, limit=1))
-            values = {
-                "full_name": row["full_name"],
-                "normalized_name": row["normalized_name"],
-                "birth_day": row["birth_day"],
-                "birth_month": row["birth_month"],
-                "birth_year": row.get("birth_year"),
-                "is_active": True,
-                "source": "excel",
-                "updated_at": utc_now(),
-            }
-            if existing:
-                self._update("annual_birthdays", {"id": existing["id"]}, values)
-                updated += 1
-            else:
-                self._insert("annual_birthdays", values)
-                created += 1
-        self._insert(
-            "schedule_imports",
-            {
-                "file_name": file_name[:255],
-                "imported_by": imported_by,
-                "row_count": len(rows),
-                "status": "confirmed",
-                "confirmed_at": utc_now(),
+    def set_required_amount(self, amount: int, from_date: str) -> None:
+        self._request(
+            "PATCH",
+            "birthday_events",
+            params={"event_date": f"gte.{from_date}"},
+            payload={"required_amount": amount},
+            prefer="return=minimal",
+        )
+
+    def list_event_payments(self, event_ids: list[Any]) -> list[dict[str, Any]]:
+        """All payment rows of the events, read in pages (PostgREST caps a response)."""
+        rows: list[dict[str, Any]] = []
+        while event_ids:
+            page = self._request(
+                "GET",
+                "birthday_payments",
+                params={
+                    "select": "*",
+                    "birthday_event_id": self._filter(event_ids),
+                    "order": "id.asc",
+                    "limit": "500",
+                    "offset": str(len(rows)),
+                },
+            ) or []
+            rows.extend(page)
+            if len(page) < 500:
+                break
+        return rows
+
+    def set_payment(self, admin_id: int, payer_id: Any, event_id: Any, status: str, amount: int = 0) -> dict[str, Any]:
+        """Write the payment and its audit row in one database transaction."""
+        return self._request(
+            "POST",
+            "rpc/set_birthday_payment",
+            payload={
+                "p_admin_id": admin_id,
+                "p_payer_id": payer_id,
+                "p_event_id": event_id,
+                "p_status": status,
+                "p_amount": amount,
             },
         )
-        return {"created": created, "updated": updated}
 
-    def list_collections(self, status: str | None = None) -> list[dict[str, Any]]:
-        filters = {"status": status} if status else None
-        return self._select("collections", filters, order="deadline", desc=True)
-
-    def list_year_collections(self, year: int, *, test_mode: bool = False) -> list[dict[str, Any]]:
-        return self._select(
-            "collections",
-            {"collection_year": year, "test_mode": test_mode},
-            order="collection_month",
-        )
-
-    def list_month_collections(
-        self, year: int, month: int, *, test_mode: bool = False
-    ) -> list[dict[str, Any]]:
-        return self._select(
-            "collections",
-            {
-                "collection_year": year,
-                "collection_month": month,
-                "test_mode": test_mode,
-            },
-            order="collection_period",
-        )
-
-    def ensure_automatic_collection(self, values: dict[str, Any]) -> dict[str, Any]:
-        filters = {
-            "collection_year": values["collection_year"],
-            "collection_month": values["collection_month"],
-            "collection_period": values["collection_period"],
-            "test_mode": bool(values.get("test_mode", False)),
-        }
-        existing = self._first(self._select("collections", filters, limit=1))
-        if existing:
-            return existing
-        try:
-            return self._insert("collections", values)
-        except DatabaseError as exc:
-            if exc.status_code != 409:
-                raise
-            existing = self._first(self._select("collections", filters, limit=1))
-            if not existing:
-                raise
-            return existing
-
+    # ----- receipts sent through the previous version of the bot ---------
     def get_collection(self, collection_id: Any) -> dict[str, Any] | None:
         return self._first(self._select("collections", {"id": collection_id}, limit=1))
 
-    def create_collection(self, values: dict[str, Any]) -> dict[str, Any]:
-        return self._insert("collections", values)
-
-    def update_collection(
-        self, collection_id: Any, values: dict[str, Any]
-    ) -> dict[str, Any] | None:
-        return self._update("collections", {"id": collection_id}, values)
-
-    def get_payment(self, member_id: Any, collection_id: Any) -> dict[str, Any] | None:
-        return self._first(
-            self._select(
-                "payments",
-                {"member_id": member_id, "collection_id": collection_id},
-                limit=1,
-            )
-        )
+    def receipt_employee_ids(self, payment: dict[str, Any], collection: dict[str, Any]) -> list[Any]:
+        """Employees whose birthdays the receipt covers, duplicates resolved."""
+        ids = [row["birthday_id"] for row in self._select("payment_birthdays", {"payment_id": payment["id"]})]
+        if not ids:
+            ids = list(collection.get("birthday_entry_ids") or [])
+        if not ids:
+            return []
+        rows = self._select("annual_birthdays", {"id": ids})
+        return [row.get("merged_into") or row["id"] for row in rows]
 
     def get_payment_by_id(self, payment_id: Any) -> dict[str, Any] | None:
         return self._first(self._select("payments", {"id": payment_id}, limit=1))
-
-    def list_payment_birthdays(
-        self, payment_id: Any | None = None, birthday_id: Any | None = None
-    ) -> list[dict[str, Any]]:
-        filters: dict[str, Any] = {}
-        if payment_id is not None:
-            filters["payment_id"] = payment_id
-        if birthday_id is not None:
-            filters["birthday_id"] = birthday_id
-        return self._select("payment_birthdays", filters or None)
-
-    def payments_with_items(self, collection_ids: list[Any]) -> list[dict[str, Any]]:
-        """All payments of the given collections with linked birthday ids (2 requests)."""
-        ids = [value for value in collection_ids if value is not None]
-        if not ids:
-            return []
-        rows = self._select("payments", {"collection_id": ids}, order="paid_at")
-        payment_ids = [row["id"] for row in rows]
-        links: dict[str, list[Any]] = {}
-        amounts: dict[str, dict[str, int]] = {}
-        if payment_ids:
-            for item in self._select("payment_birthdays", {"payment_id": [str(v) for v in payment_ids]}):
-                links.setdefault(str(item["payment_id"]), []).append(item["birthday_id"])
-                amounts.setdefault(str(item["payment_id"]), {})[str(item["birthday_id"])] = int(item.get("amount") or 0)
-        for row in rows:
-            row["birthday_ids"] = links.get(str(row["id"]), [])
-            row["birthday_amounts"] = amounts.get(str(row["id"]), {})
-        return rows
-
-    def payment_items(self, member_id: Any, collection_id: Any) -> list[dict[str, Any]]:
-        """Return payments with their linked birthday rows for one employee/period."""
-        rows = self.list_payments(member_id=member_id, collection_id=collection_id)
-        for row in rows:
-            items = self.list_payment_birthdays(payment_id=row["id"])
-            row["birthday_ids"] = [item["birthday_id"] for item in items]
-            row["birthday_amounts"] = {str(item["birthday_id"]): int(item.get("amount") or 0) for item in items}
-        return rows
-
-    def save_receipt(
-        self,
-        member_id: Any,
-        collection_id: Any,
-        amount: Any,
-        receipt_file_id: str,
-        birthday_ids: list[Any] | None = None,
-        payment_scope: str = "collection",
-    ) -> dict[str, Any]:
-        selected = sorted({str(value) for value in (birthday_ids or [])})
-        existing = None
-        for candidate in self.payment_items(member_id, collection_id):
-            linked = sorted(str(value) for value in candidate.get("birthday_ids") or [])
-            if linked == selected and candidate.get("status") != "approved":
-                existing = candidate
-                break
-        row = {
-            "member_id": member_id,
-            "collection_id": collection_id,
-            "amount": amount,
-            "receipt_file_id": receipt_file_id,
-            "status": "pending",
-            "payment_scope": payment_scope,
-            "rejection_reason": None,
-            "submitted_at": utc_now(),
-            "paid_at": utc_now(),
-        }
-        if existing:
-            payment = self._update("payments", {"id": existing["id"]}, row) or existing
-        else:
-            payment = self._insert("payments", row)
-        self._delete("payment_birthdays", {"payment_id": payment["id"]})
-        per_item = int(amount) // len(selected) if selected else int(amount)
-        for birthday_id in selected:
-            self._insert(
-                "payment_birthdays",
-                {
-                    "payment_id": str(payment["id"]),
-                    "birthday_id": int(birthday_id),
-                    "amount": per_item,
-                },
-            )
-        payment["birthday_ids"] = selected
-        return payment
 
     def list_payments(
         self,
@@ -597,17 +394,16 @@ class SupabaseRepository:
         return self._select("notification_deliveries", order="created_at", desc=True, limit=limit)
 
     SCHEMA_CHECKS = {
-        "members": "id,telegram_id,full_name,birthday,is_active,is_admin,approval_status,requested_at,updated_at",
-        "collections": "id,title,amount,deadline,reminder_date,status,collection_year,collection_month,collection_period,unit_amount,birthday_count,birthday_entry_ids,birthday_member_ids,exclude_celebrants,automated,test_mode,follow_up_dates,source,tariff_effective_date",
-        "payments": "id,member_id,collection_id,amount,status,receipt_file_id,payment_scope,rejection_reason,submitted_at,paid_at,reviewed_at,import_key,source,payer_birthday_id,billing_year,billing_month,expected_amount,admin_confirmed",
-        "payment_birthdays": "payment_id,birthday_id,amount",
-        "annual_birthdays": "id,full_name,normalized_name,birth_day,birth_month,birth_year,linked_member_id,is_active,source",
+        "members": "id,telegram_id,full_name,birthday,is_active,approval_status",
+        "annual_birthdays": "id,source_id,last_name,first_name,linked_member_id,merged_into,is_active",
+        "birthday_events": "id,employee_id,event_date,accounting_period,required_amount",
+        "birthday_payments": "id,payer_id,birthday_event_id,status,amount,paid_at,confirmed_by",
+        "audit_logs": "id,admin_id,action,payment_id,old_value,new_value",
         "bot_settings": "key,value",
         "conversation_states": "telegram_id,state,data",
         "processed_updates": "update_id",
         "notification_deliveries": "dedupe_key,kind,status,chat_id,sent_at,last_error",
         "cron_runs": "run_key,status",
-        "schedule_imports": "id,file_name",
     }
 
     def schema_report(self) -> list[tuple[str, bool]]:

@@ -3,10 +3,6 @@
   "crons": [
     {
       "path": "/api/reminder",
-      "schedule": "0 4 1 * *"
-    },
-    {
-      "path": "/api/reminder",
       "schedule": "0 4 15,28 * *"
     }
   ]

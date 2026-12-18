@@ -14,8 +14,8 @@ MONTHS = [
     "Iyun",
     "Iyul",
     "Avgust",
-    "Sentabr",
-    "Oktabr",
+    "Sentyabr",
+    "Oktyabr",
     "Noyabr",
     "Dekabr",
 ]
@@ -34,34 +34,6 @@ def parse_date(value: Any) -> date | None:
         return None
 
 
-def next_birthday(birthday: date, today: date) -> date:
-    day = birthday.day
-    month = birthday.month
-    try:
-        candidate = date(today.year, month, day)
-    except ValueError:  # 29 February in a non-leap year
-        candidate = date(today.year, 2, 28)
-    if candidate < today:
-        try:
-            candidate = date(today.year + 1, month, day)
-        except ValueError:
-            candidate = date(today.year + 1, 2, 28)
-    return candidate
-
-
-def upcoming_members(
-    members: list[dict[str, Any]], today: date
-) -> list[tuple[dict[str, Any], date, int]]:
-    result: list[tuple[dict[str, Any], date, int]] = []
-    for member in members:
-        birthday = parse_date(member.get("birthday"))
-        if not birthday:
-            continue
-        occurrence = next_birthday(birthday, today)
-        result.append((member, occurrence, (occurrence - today).days))
-    return sorted(result, key=lambda item: (item[2], item[0].get("full_name", "")))
-
-
 def valid_birthday_input(text: str, today: date | None = None) -> date | None:
     """Parse DD.MM.YYYY; reject future dates and implausible years."""
     cleaned = text.strip()
@@ -77,18 +49,6 @@ def valid_birthday_input(text: str, today: date | None = None) -> date | None:
     return None
 
 
-def next_occurrence(day: int, month: int, today: date) -> date:
-    """Next calendar occurrence of day/month (29 Feb falls back to 28 Feb)."""
-    for year in (today.year, today.year + 1):
-        try:
-            candidate = date(year, month, day)
-        except ValueError:
-            candidate = date(year, 2, 28)
-        if candidate >= today:
-            return candidate
-    return date(today.year + 1, month, min(day, 28))
-
-
 def day_month(day: int, month: int) -> str:
     return f"{int(day)}-{MONTHS[int(month) - 1].lower()}"
 
@@ -97,7 +57,7 @@ def month_days(month: int, year: int) -> int:
     return calendar.monthrange(year, month)[1]
 
 
-MONTH_ICONS = ["❄️", "❄️", "🌷", "🌷", "🌷", "☀️", "☀️", "☀️", "🍂", "🍂", "🍂", "🎄"]
+MONTH_ICONS = ["❄️", "☃️", "🌷", "🌸", "🌺", "☀️", "🏖", "🌻", "🍂", "🍁", "🍂", "🎄"]
 
 
 def money(value: Any) -> str:
@@ -114,3 +74,20 @@ def shift_month(year: int, month: int, offset: int) -> tuple[int, int]:
     absolute = year * 12 + month - 1 + offset
     new_year, index = divmod(absolute, 12)
     return new_year, index + 1
+
+
+# The accounting period runs from September to August.
+PERIOD_MONTHS = (9, 10, 11, 12, 1, 2, 3, 4, 5, 6, 7, 8)
+
+
+def period_start_year(day: date) -> int:
+    return day.year if day.month >= 9 else day.year - 1
+
+
+def period_key(start_year: int) -> str:
+    return f"{start_year}-{start_year + 1}"
+
+
+def birthday_in_period(day: int, month: int, start_year: int) -> date:
+    year = start_year if month >= 9 else start_year + 1
+    return date(year, month, min(day, month_days(month, year)))

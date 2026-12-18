@@ -1,196 +1,81 @@
-"""Excel reports. openpyxl is imported lazily by callers so a broken Excel
-dependency can never stop the webhook from answering."""
+"""Excel report in the layout of the original table. openpyxl is imported lazily
+by the caller so a broken Excel dependency can never stop the webhook."""
 
 from __future__ import annotations
 
 import io
-from datetime import date
+from itertools import groupby
 from typing import Any
 
 from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
 
-from .dates import MONTHS
-from .ledger import STATUS_NAMES, Ledger
+from .dates import MONTHS, period_key
+from .formatting import STATUS_ICONS, short_name
+from .ledger import Ledger
 
-
-HEADER = PatternFill("solid", fgColor="C6EFCE")   # och yashil
-PAID = PatternFill("solid", fgColor="C6EFCE")     # och yashil
-UNPAID = PatternFill("solid", fgColor="FFC7CE")   # och qizil
-PENDING = PatternFill("solid", fgColor="FFEB9C")  # och sariq
-TOTAL = PatternFill("solid", fgColor="DDEBF7")
-
-SECTIONS = ("calendar", "monthly", "yearly", "paid", "unpaid", "deliveries")
-SECTION_TITLES = {
-    "calendar": "Yillik tug‘ilgan kunlar jadvali",
-    "monthly": "Oylik to‘lovlar hisoboti",
-    "yearly": "Yillik to‘lovlar hisoboti",
-    "paid": "To‘laganlar ro‘yxati",
-    "unpaid": "To‘lamaganlar ro‘yxati",
-    "deliveries": "Eslatma yuborilishi hisoboti",
-    "all": "To‘liq hisobot",
-}
+HEADER = PatternFill("solid", fgColor="DDEBF7")
+TOTAL = PatternFill("solid", fgColor="FFF2CC")
+THIN = Side(style="thin", color="BFBFBF")
+FIRST_EVENT_COLUMN = 5
+FIRST_ROW = 3
 
 
-def _fill_for(status: str) -> PatternFill | None:
-    if status == "paid":
-        return PAID
-    if status == "pending":
-        return PENDING
-    if status in ("unpaid", "rejected"):
-        return UNPAID
-    return None
-
-
-def _finish_sheet(sheet: Any) -> None:
-    for cell in sheet[1]:
-        cell.font = Font(bold=True)
-        cell.fill = HEADER
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    sheet.freeze_panes = "A2"
-    sheet.auto_filter.ref = sheet.dimensions
-    for column in sheet.columns:
-        letter = column[0].column_letter
-        sheet.column_dimensions[letter].width = min(max(len(str(cell.value or "")) for cell in column) + 3, 42)
-
-
-def _total_row(sheet: Any, values: list[Any]) -> None:
-    sheet.append(values)
-    for cell in sheet[sheet.max_row]:
-        cell.font = Font(bold=True)
-        cell.fill = TOTAL
-
-
-def _calendar(workbook: Any, repo: Any) -> None:
-    sheet = workbook.create_sheet("Yillik jadval")
-    sheet.append(["T/r", "Ism-familiya", "Tug‘ilgan kun", "Tug‘ilgan oy", "Tug‘ilgan yil", "Davr", "Bog‘langan ishtirokchi", "Holati"])
-    entries = sorted(
-        repo.list_birthday_entries(active_only=False),
-        key=lambda row: (int(row.get("birth_month") or 0), int(row.get("birth_day") or 0), str(row.get("full_name", ""))),
-    )
-    for index, row in enumerate(entries, 1):
-        sheet.append([
-            index, row.get("full_name"), row.get("birth_day"), MONTHS[int(row.get("birth_month") or 1) - 1],
-            row.get("birth_year") or "", "1-yig‘im (1–15)" if int(row.get("birth_day") or 0) <= 15 else "2-yig‘im (16–oxiri)",
-            "Ha" if row.get("linked_member_id") else "Yo‘q", "Faol" if row.get("is_active", True) else "Nofaol",
-        ])
-    _finish_sheet(sheet)
-
-
-def _monthly_rows(repo: Any, ledger: Ledger, today: date) -> list[dict[str, Any]]:
-    rows = []
-    for member in repo.list_active_members():
-        view = ledger.month_view(member, today.year, today.month)
-        rows.append({"member": member, "view": view})
-    return rows
-
-
-def _monthly(workbook: Any, rows: list[dict[str, Any]], today: date) -> None:
-    sheet = workbook.create_sheet(f"{MONTHS[today.month - 1]} {today.year}")
-    sheet.append([
-        "T/r", "Ism-familiya", "Birinchi yig‘im summasi", "Birinchi yig‘im holati",
-        "Ikkinchi yig‘im summasi", "Ikkinchi yig‘im holati", "Oylik jami to‘lov",
-        "Tasdiqlangan to‘lov", "Qolgan to‘lov", "To‘lov bajarilishi foizi",
-    ])
-    for index, item in enumerate(rows, 1):
-        view = item["view"]
-        first, second = view["periods"]
-        remaining = max(0, view["total"] - view["approved"])
-        sheet.append([
-            index, item["member"].get("full_name"), first["expected"], STATUS_NAMES[first["status"]],
-            second["expected"], STATUS_NAMES[second["status"]], view["total"], view["approved"],
-            remaining, view["completion"],
-        ])
-        for col, period in ((4, first), (6, second)):
-            fill = _fill_for(period["status"])
-            if fill:
-                sheet.cell(sheet.max_row, col).fill = fill
-    last = sheet.max_row
-    _total_row(sheet, ["", "JAMI", f"=SUM(C2:C{last})", "", f"=SUM(E2:E{last})", "", f"=SUM(G2:G{last})", f"=SUM(H2:H{last})", f"=SUM(I2:I{last})", ""])
-    _finish_sheet(sheet)
-
-
-def _yearly(workbook: Any, repo: Any, ledger: Ledger, today: date) -> None:
-    sheet = workbook.create_sheet(f"Yillik to‘lovlar {today.year}")
-    sheet.append(["T/r", "Ism-familiya", *MONTHS, "Jami hisoblangan", "Jami tasdiqlangan", "Qolgan to‘lov"])
-    ledger.preload_year(today.year)
-    for index, member in enumerate(repo.list_active_members(), 1):
-        approved_by_month, expected_total, approved_total = [], 0, 0
-        for month in range(1, 13):
-            view = ledger.month_view(member, today.year, month)
-            started_expected = sum(item["expected"] for item in view["periods"] if item["started"])
-            expected_total += started_expected
-            approved_total += view["approved"]
-            approved_by_month.append(view["approved"])
-        sheet.append([index, member.get("full_name"), *approved_by_month, expected_total, approved_total, max(0, expected_total - approved_total)])
-    last = sheet.max_row
-    letters = [chr(ord("C") + offset) for offset in range(15)]
-    _total_row(sheet, ["", "JAMI", *[f"=SUM({letter}2:{letter}{last})" for letter in letters]])
-    _finish_sheet(sheet)
-
-
-def _paid_unpaid(workbook: Any, rows: list[dict[str, Any]], which: str) -> None:
-    if which == "paid":
-        sheet = workbook.create_sheet("To‘laganlar")
-        sheet.append(["T/r", "Ism-familiya", "Tasdiqlangan to‘lov", "Joriy hisoblangan to‘lov", "To‘lov sanasi"])
-    else:
-        sheet = workbook.create_sheet("To‘lamaganlar")
-        sheet.append(["T/r", "Ism-familiya", "Qolgan to‘lov", "Tasdiqlash kutilmoqda", "Holati"])
-    number = 0
-    for item in rows:
-        view = item["view"]
-        started_expected = sum(period["expected"] for period in view["periods"] if period["started"])
-        if which == "paid" and started_expected > 0 and view["approved"] >= started_expected:
-            number += 1
-            sheet.append([number, item["member"].get("full_name"), view["approved"], started_expected, view["last_paid"] or "—"])
-            sheet.cell(sheet.max_row, 3).fill = PAID
-        elif which == "unpaid" and (view["due"] > 0 or view["pending"] > 0):
-            number += 1
-            sheet.append([number, item["member"].get("full_name"), view["due"], view["pending"], STATUS_NAMES[view["status"]]])
-            sheet.cell(sheet.max_row, 3).fill = UNPAID if view["due"] else PENDING
-    _finish_sheet(sheet)
-
-
-def _deliveries(workbook: Any, repo: Any) -> None:
-    sheet = workbook.create_sheet("Xabarlar hisoboti")
-    sheet.append(["T/r", "Xabar turi", "Telegram ID", "Holati", "Yuborilgan vaqt", "Xatolik"])
-    kinds = {
-        "collection_private": "Yig‘im eslatmasi",
-        "unpaid_extra": "Qo‘shimcha eslatma",
-        "activation": "Faollashtirish xabari",
-        "birthday_private": "Tug‘ilgan kun tabrigi",
-    }
-    for index, row in enumerate(repo.list_notification_deliveries(), 1):
-        sheet.append([
-            index, kinds.get(str(row.get("kind")), row.get("kind")), row.get("chat_id"), row.get("status"),
-            str(row.get("sent_at") or "")[:19].replace("T", " "), row.get("last_error"),
-        ])
-        fill = PAID if row.get("status") == "sent" else UNPAID if row.get("status") == "failed" else PENDING
-        sheet.cell(sheet.max_row, 4).fill = fill
-    _finish_sheet(sheet)
-
-
-def build_admin_report(repo: Any, today: date, section: str = "all") -> bytes:
-    sections = SECTIONS if section == "all" else (section,)
+def build_payment_report(ledger: Ledger, start_year: int) -> bytes:
     workbook = Workbook()
-    default_sheet = workbook.active
-    ledger = Ledger(repo, today)
-    monthly_rows: list[dict[str, Any]] | None = None
-    for name in sections:
-        if name == "calendar":
-            _calendar(workbook, repo)
-        elif name == "yearly":
-            _yearly(workbook, repo, ledger, today)
-        elif name == "deliveries":
-            _deliveries(workbook, repo)
-        elif name in ("monthly", "paid", "unpaid"):
-            if monthly_rows is None:
-                monthly_rows = _monthly_rows(repo, ledger, today)
-            if name == "monthly":
-                _monthly(workbook, monthly_rows, today)
-            else:
-                _paid_unpaid(workbook, monthly_rows, name)
-    workbook.remove(default_sheet)
+    sheet = workbook.active
+    sheet.title = period_key(start_year)
+    events = ledger.events(start_year)
+    for column, title in enumerate(("№", "F.I.Sh.", "Tug‘ilgan kun", "Yili"), 1):
+        sheet.cell(1, column, title)
+        sheet.merge_cells(start_row=1, end_row=2, start_column=column, end_column=column)
+
+    column = FIRST_EVENT_COLUMN
+    for month, group in groupby(events, key=lambda row: row["date"].month):
+        first = column
+        for event in group:
+            sheet.cell(2, column, f"{short_name(event['owner'])} {event['date']:%d.%m}")
+            column += 1
+        sheet.cell(1, first, MONTHS[month - 1])
+        if column - 1 > first:
+            sheet.merge_cells(start_row=1, end_row=1, start_column=first, end_column=column - 1)
+
+    states = [{str(row["id"]): (status, amount) for row, status, amount in ledger.event_statuses(event)} for event in events]
+    shown = {key for state in states for key in state} | {str(row["id"]) for row in ledger.employees()}
+    people = sorted((row for key, row in ledger.all_employees().items() if key in shown), key=lambda row: int(row["source_id"]))
+    for row_number, person in enumerate(people, FIRST_ROW):
+        sheet.cell(row_number, 1, person["source_id"])
+        sheet.cell(row_number, 2, person["full_name"])
+        sheet.cell(row_number, 3, f"{int(person['birth_day']):02d}.{int(person['birth_month']):02d}")
+        sheet.cell(row_number, 4, person.get("birth_year"))
+        for offset, state in enumerate(states):
+            status, amount = state.get(str(person["id"]), (None, 0))
+            if status == "paid":
+                sheet.cell(row_number, FIRST_EVENT_COLUMN + offset, amount).number_format = "#,##0"
+            elif status == "exempt":
+                sheet.cell(row_number, FIRST_EVENT_COLUMN + offset, STATUS_ICONS["exempt"])
+
+    last = FIRST_ROW + len(people) - 1
+    total = last + 1
+    sheet.cell(total, 2, "JAMI")
+    for offset in range(len(events)):
+        letter = get_column_letter(FIRST_EVENT_COLUMN + offset)
+        sheet[f"{letter}{total}"] = f"=SUM({letter}{FIRST_ROW}:{letter}{last})"
+        sheet[f"{letter}{total}"].number_format = "#,##0"
+    for row in sheet.iter_rows(min_row=1, max_row=total, max_col=max(4, 4 + len(events))):
+        for cell in row:
+            cell.border = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
+            cell.alignment = Alignment(horizontal="left" if cell.column == 2 and cell.row > 2 else "center", vertical="center", wrap_text=cell.row <= 2)
+            if cell.row <= 2 or cell.row == total:
+                cell.font = Font(bold=True)
+                cell.fill = HEADER if cell.row <= 2 else TOTAL
+    for index, width in enumerate((5, 40, 13, 8), 1):
+        sheet.column_dimensions[get_column_letter(index)].width = width
+    for offset in range(len(events)):
+        sheet.column_dimensions[get_column_letter(FIRST_EVENT_COLUMN + offset)].width = 16
+    sheet.row_dimensions[2].height = 48
+    sheet.freeze_panes = "C3"
     output = io.BytesIO()
     workbook.save(output)
     return output.getvalue()

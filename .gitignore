@@ -9,3 +9,6 @@ venv/
 
 # Private RIAX source workbooks must never be committed.
 Tugilgan_Kun_*.xlsx
+
+# Seed data holds employees' names, birth dates and payments; this repo is public.
+supabase/private/
