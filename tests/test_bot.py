@@ -124,7 +124,7 @@ def test_all_commands_produce_real_responses():
     for index, command in enumerate(["/start", "/birthdays", "/payment", "/status", "/history", "/calendar", "/profile"], start=1):
         service.process_update(message(index, 10, command))
     all_text = "\n".join(item["text"] for item in telegram.messages)
-    assert "RIAX Birthday" in all_text
+    assert "🌸🌷 <b>Assalomu alaykum!</b> 🌷🌸" in all_text
     assert "OYIDAGI TUG‘ILGAN KUNLAR" in all_text
     assert "Dekabr" in all_text
     assert "TO‘LOVLAR TARIXI" in all_text
@@ -368,7 +368,9 @@ def test_start_survives_conversation_state_cleanup_failure_for_approved_member()
 
     repo.clear_state = unavailable_clear_state
     BotService(settings, repo, telegram).process_update(message(10, 10, "/start"))
-    assert "Assalomu alaykum, aziz hamkasb" in telegram.messages[-1]["text"]
+    assert telegram.messages[-1]["text"] == (
+        "🌸🌷 <b>Assalomu alaykum!</b> 🌷🌸\n\n👇 Kerakli bo‘limni tanlang:"
+    )
     labels = [button["text"] for row in telegram.messages[-1]["reply_markup"]["inline_keyboard"] for button in row]
     assert "📅 Barcha tug‘ilgan kunlar" in labels
 

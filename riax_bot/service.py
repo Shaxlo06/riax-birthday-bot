@@ -141,13 +141,8 @@ class BotService:
     # ------------------------------------------------------------------
     def welcome(self, chat_id: int, telegram_id: int, member: dict[str, Any] | None) -> None:
         admin = self.is_admin(telegram_id)
-        lines = ["🎂 <b>RIAX Birthday</b> 🌹💐\n", "🌸 Assalomu alaykum, aziz hamkasb!\n"]
-        if admin and self.mode() != MODE_ACTIVE:
-            lines.append("🛠 Rejim: <b>Ro‘yxatdan o‘tish</b> (REGISTRATION_MODE). Xodimlar uchun faqat /start ochiq; siz barcha bo‘limlarni sinab ko‘rishingiz mumkin.\n")
-        if admin and not member:
-            lines.append("ℹ️ Siz hali ishtirokchi sifatida ro‘yxatdan o‘tmagansiz. /start → ✅ Ha orqali ro‘yxatdan o‘ting.\n")
-        lines.append("Kerakli bo‘limni tanlang 👇")
-        self.send(chat_id, "\n".join(lines), main_menu(admin))
+        text = "🌸🌷 <b>Assalomu alaykum!</b> 🌷🌸\n\n👇 Kerakli bo‘limni tanlang:"
+        self.send(chat_id, text, main_menu(admin))
 
     _welcome = welcome
 
